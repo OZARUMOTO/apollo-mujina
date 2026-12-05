@@ -89,6 +89,16 @@ const ASIC_INTERFACE: u8 = 0;
 /// Telemetry baud is fixed at the CP2105 default.
 const MCU_BAUD: u32 = 115_200;
 
+/// How long to wait for the MCU to answer a command.
+///
+/// The MCU replies in a few milliseconds, but a bridged stick reaches it
+/// through a pseudo-terminal hop, and under load a short deadline turns a
+/// slow reply into a failed bring-up. That matters because bring-up stops
+/// between enabling the rail and releasing the chip reset: a timeout there
+/// leaves the ASIC powered but in reset, which reads as `found 0 chips` and
+/// retries forever.
+const MCU_TIMEOUT_MS: u64 = 1_000;
+
 /* CP210x vendor requests, from cgminer's usbutils.h. */
 const CP210X_VENDOR_SPECIFIC: u8 = 0xff;
 const CP210X_WRITE_LATCH: u16 = 0x37e1;
@@ -450,7 +460,7 @@ impl Mcu {
         self.writer.flush().await.ok();
 
         let mut reply = [0u8; 1];
-        time::timeout(Duration::from_millis(300), self.reader.read_exact(&mut reply))
+        time::timeout(Duration::from_millis(MCU_TIMEOUT_MS), self.reader.read_exact(&mut reply))
             .await
             .map_err(|_| anyhow!("MCU did not answer {command:?}"))?
             .context("reading MCU reply")?;
@@ -464,7 +474,7 @@ impl Mcu {
         self.writer.flush().await.ok();
 
         let mut reply = [0u8; 7];
-        time::timeout(Duration::from_millis(300), self.reader.read_exact(&mut reply))
+        time::timeout(Duration::from_millis(MCU_TIMEOUT_MS), self.reader.read_exact(&mut reply))
             .await
             .map_err(|_| anyhow!("MCU telemetry timed out"))?
             .context("reading MCU telemetry")?;
