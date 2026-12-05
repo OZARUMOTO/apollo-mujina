@@ -479,6 +479,19 @@ impl Scheduler {
 
         for (thread_id, extranonce_range) in eligible.into_iter().zip(extranonce_slices) {
             let starting_extranonce = Some(extranonce_range.start());
+
+            // The task this thread held for this source, if any.
+            //
+            // One live task per (source, thread) is the whole point: a new
+            // entry and share channel per job would grow the stream map the
+            // loop polls on every iteration for as long as the miner runs.
+            let superseded: Vec<TaskId> = self
+                .tasks
+                .iter()
+                .filter(|(_, entry)| entry.source_id == source_id && entry.thread_id == thread_id)
+                .map(|(task_id, _)| task_id)
+                .collect();
+
             let entry = self
                 .threads
                 .get_mut(thread_id)
@@ -517,6 +530,13 @@ impl Scheduler {
                     thread_id,
                 });
                 share_channels.insert(task_id, ReceiverStream::new(share_rx));
+
+                // Retire the task this update replaced now that the new one
+                // is registered, so its channel and routing entry are freed.
+                for old_task_id in superseded {
+                    self.tasks.remove(old_task_id);
+                    share_channels.remove(&old_task_id);
+                }
             }
         }
     }

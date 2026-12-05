@@ -142,34 +142,28 @@ impl HashThread for BM13xxThread {
 
     async fn update_task(&mut self, new_task: HashTask) -> Result<Option<HashTask>> {
         let (response_tx, response_rx) = oneshot::channel();
-
-        self.command_tx
-            .send(ThreadCommand::UpdateTask {
+        hand_off(
+            &self.command_tx,
+            ThreadCommand::UpdateTask {
                 new_task,
                 response_tx,
-            })
-            .await
-            .map_err(|_| anyhow!("command channel closed"))?;
-
-        response_rx
-            .await
-            .map_err(|_| anyhow!("no response from thread"))?
+            },
+            response_rx,
+        )
+        .await
     }
 
     async fn replace_task(&mut self, new_task: HashTask) -> Result<Option<HashTask>> {
         let (response_tx, response_rx) = oneshot::channel();
-
-        self.command_tx
-            .send(ThreadCommand::ReplaceTask {
+        hand_off(
+            &self.command_tx,
+            ThreadCommand::ReplaceTask {
                 new_task,
                 response_tx,
-            })
-            .await
-            .map_err(|_| anyhow!("command channel closed"))?;
-
-        response_rx
-            .await
-            .map_err(|_| anyhow!("no response from thread"))?
+            },
+            response_rx,
+        )
+        .await
     }
 
     async fn go_idle(&mut self) -> Result<Option<HashTask>> {
@@ -191,6 +185,50 @@ impl HashThread for BM13xxThread {
 
     fn status(&self) -> HashThreadStatus {
         self.status.read().unwrap().clone()
+    }
+}
+
+/// How long a task hand-off may wait for room in a thread's command queue.
+///
+/// The queue only has to have a free slot, so this is short.
+const TASK_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a task hand-off may wait for the thread to take the job.
+///
+/// Long enough to cover a first job, where the thread initialises the chain
+/// and talks to every chip. What it must not be is unbounded: the scheduler is
+/// the only consumer of the share channels, so a thread that never answers
+/// must cost a bounded stall, not the whole miner.
+const TASK_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Hands a task to a thread actor and waits, within limits, for it to act.
+///
+/// The scheduler is the only consumer of the share channels, so it must never
+/// block on a thread. If it did, a thread held up writing to a chip would stop
+/// the scheduler draining shares; its share queue would fill and the thread
+/// would block on that in turn, wedging the whole rig until restart. Both waits
+/// are bounded here, and a thread that misses the reply deadline keeps its old
+/// job: the new task is still queued behind it, so nothing is lost.
+async fn hand_off(
+    command_tx: &mpsc::Sender<ThreadCommand>,
+    command: ThreadCommand,
+    response_rx: oneshot::Receiver<Result<Option<HashTask>>>,
+) -> Result<Option<HashTask>> {
+    match time::timeout(TASK_QUEUE_TIMEOUT, command_tx.send(command)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => bail!("command channel closed"),
+        Err(_) => bail!("command channel full; dropping this job update"),
+    }
+
+    match time::timeout(TASK_REPLY_TIMEOUT, response_rx).await {
+        Ok(reply) => reply.map_err(|_| anyhow!("no response from thread"))?,
+        Err(_) => {
+            warn!(
+                timeout_secs = TASK_REPLY_TIMEOUT.as_secs(),
+                "Thread did not take new work in time; it keeps its old job"
+            );
+            Ok(None)
+        }
     }
 }
 
@@ -892,19 +930,34 @@ where
                             );
                         }
 
-                        // Send via task's dedicated channel
-                        if task.share_tx.send(share).await.is_err() {
-                            // Channel closed = task replaced, share is stale
-                            debug!("Share channel closed (task replaced)");
-                        } else {
-                            debug!(
-                                chip_job_id = job_id,
-                                nonce = format!("{:#x}", nonce),
-                                hash = %hash,
-                                hash_diff = %Difficulty::from_hash(&hash),
-                                target_diff = %Difficulty::from_target(task.share_target),
-                                "Share found and sent"
-                            );
+                        // Send via task's dedicated channel.
+                        //
+                        // Never wait for room: this actor also owns the chip
+                        // link, so blocking here stops it reading nonces and
+                        // the two sides deadlock. A full queue costs this one
+                        // share.
+                        match task.share_tx.try_send(share) {
+                            Ok(()) => {
+                                debug!(
+                                    chip_job_id = job_id,
+                                    nonce = format!("{:#x}", nonce),
+                                    hash = %hash,
+                                    hash_diff = %Difficulty::from_hash(&hash),
+                                    target_diff = %Difficulty::from_target(task.share_target),
+                                    "Share found and sent"
+                                );
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                // Channel closed = task replaced, share is stale
+                                debug!("Share channel closed (task replaced)");
+                            }
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                warn!(
+                                    chip_job_id = job_id,
+                                    hash_diff = %Difficulty::from_hash(&hash),
+                                    "Share queue full; share dropped"
+                                );
+                            }
                         }
                     } else {
                         trace!(
