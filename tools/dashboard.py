@@ -15,6 +15,7 @@ restart of any single component.
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -27,6 +28,12 @@ POOL_METRICS = "http://127.0.0.1:9090/metrics"
 MINER_BOARDS = "http://127.0.0.1:7785/api/v0/boards"
 MINER_STATUS = "http://127.0.0.1:7785/api/v0/miner"
 NODE_TIP = "http://127.0.0.1:3000/blocks/tip/height"
+
+# Our own worker identity, so the page knows which pool client is us.
+# The pool's per-channel hashrate is a short moving average: for minutes
+# after a reconnect it reports a fraction of the real rate. For our own
+# channel the miner's exact count is used instead.
+POOL_USER = os.environ.get("MUJINA_POOL_USER") or None
 
 TIMEOUT = 2.0
 
@@ -197,9 +204,23 @@ def stats() -> dict:
     tip = fetch(NODE_TIP)
     boards = parse_boards(fetch_json(MINER_BOARDS))
 
+    own_estimate = None
+    pool_total_exact = None
+    if pool is not None:
+        pool_total_exact = pool["hashrate_total"]
+        if POOL_USER:
+            own = next((c for c in pool["clients"] if c["identity"] == POOL_USER), None)
+            if own is not None:
+                own_estimate = own["hashrate"]
+                if miner and miner.get("hashrate") is not None:
+                    pool_total_exact = pool_total_exact - own["hashrate"] + miner["hashrate"]
+
     return {
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "pool": pool,
+        "pool_user": POOL_USER,
+        "pool_total_exact": pool_total_exact,
+        "own_pool_estimate": own_estimate,
         "block_alert": block_alert,
         "miner": miner,
         "node": {"tip": int(tip.strip()) if tip and tip.strip().isdigit() else None},
@@ -238,6 +259,7 @@ PAGE = """<!DOCTYPE html>
   .tag { font-size:11px; padding:1px 7px; border-radius:99px; border:1px solid var(--line); color:var(--dim); }
   .ok { color:var(--good); } .hot { color:var(--warn); } .bad { color:var(--bad); }
   .foot { color:var(--dim); font-size:11px; margin-top:18px; }
+  .note { color:var(--dim); font-size:11px; margin-top:6px; }
   svg { display:block; width:100%; height:56px; margin-top:10px; }
 </style>
 </head>
@@ -253,13 +275,15 @@ PAGE = """<!DOCTYPE html>
 <div class="grid">
   <div class="card"><div class="label">Stick hashrate (mujina)</div>
     <div class="value" id="miner-hr">–</div>
+    <div class="note" id="miner-note"></div>
     <svg id="spark" viewBox="0 0 100 30" preserveAspectRatio="none">
       <polyline id="spark-line" fill="none" stroke="#3fb950" stroke-width="1.2"
                 points="" vector-effect="non-scaling-stroke"/>
     </svg>
   </div>
-  <div class="card"><div class="label">Pool total hashrate</div>
-    <div class="value" id="pool-hr">–</div></div>
+  <div class="card"><div class="label">Pool total (ours exact)</div>
+    <div class="value" id="pool-hr">–</div>
+    <div class="note" id="pool-note"></div></div>
   <div class="card"><div class="label">Shares accepted</div>
     <div class="value" id="shares">–</div></div>
   <div class="card"><div class="label">Best share (sticks)</div>
@@ -278,9 +302,10 @@ PAGE = """<!DOCTYPE html>
 <table>
   <thead><tr><th>Stick</th><th class="num">Die °C</th><th class="num">Fan rpm</th>
              <th class="num">Input W</th><th class="num">Amps</th><th class="num">Volts</th>
-             <th class="num">Core mV</th></tr></thead>
-  <tbody id="boards"><tr><td colspan="7" class="tag">loading…</td></tr></tbody>
+             <th class="num">Core mV</th><th class="num">Status</th></tr></thead>
+  <tbody id="boards"><tr><td colspan="8" class="tag">loading…</td></tr></tbody>
 </table>
+<div class="foot" id="stick-totals"></div>
 
 <div class="foot" id="foot"></div>
 
@@ -305,6 +330,14 @@ function fmtDiff(d) {
 }
 function tempClass(c) { return c == null ? "" : c >= 65 ? "bad" : c >= 55 ? "hot" : "ok"; }
 function coreClass(mv) { return mv == null ? "" : mv >= 260 ? "ok" : mv >= 230 ? "hot" : "bad"; }
+function stickStatus(b) {
+  if (b.core_mv == null) return ["no telemetry", ""];
+  if (b.core_mv < 250) return ["rail low", "bad"];
+  if (b.temp_c != null && b.temp_c >= 60) return ["hot", "bad"];
+  if (b.core_mv < 265) return ["rail soft", "hot"];
+  if (b.temp_c != null && b.temp_c >= 50) return ["warm", "hot"];
+  return ["ok", "ok"];
+}
 
 function drawSpark() {
   if (history.length < 2) return;
@@ -326,6 +359,8 @@ async function refresh() {
 
     if (d.miner && d.miner.hashrate != null) {
       document.getElementById("miner-hr").textContent = fmtHash(d.miner.hashrate);
+      document.getElementById("miner-note").textContent = d.miner.uptime_secs == null ? ""
+        : `${fmt(d.miner.shares_submitted)} shares submitted · up ${Math.floor(d.miner.uptime_secs / 60)}m`;
       document.getElementById("best").textContent = fmtDiff(d.miner.best_share);
       history.push(d.miner.hashrate);
       if (history.length > 60) history.shift();
@@ -335,32 +370,59 @@ async function refresh() {
     }
 
     if (pool) {
-      document.getElementById("pool-hr").textContent = fmtHash(pool.hashrate_total);
+      /* The pool's per-channel hashrate is a short moving average: for
+         minutes after a reconnect it reports a fraction of the real rate.
+         Our own worker's count comes from the miner instead, so the total
+         does not sag every time the miner restarts. */
+      const total = d.pool_total_exact != null ? d.pool_total_exact : pool.hashrate_total;
+      document.getElementById("pool-hr").textContent = fmtHash(total);
+      const note = document.getElementById("pool-note");
+      if (d.own_pool_estimate != null && d.miner && d.miner.hashrate) {
+        const lagging = d.own_pool_estimate < d.miner.hashrate * 0.95;
+        note.textContent = `pool sees ${fmtHash(d.own_pool_estimate)} of ours`
+          + (lagging ? " (window still filling)" : "");
+      } else {
+        note.textContent = "sum of pool estimates";
+      }
       const accepted = pool.clients.reduce((a, c) => a + c.shares, 0);
       document.getElementById("shares").textContent = fmt(accepted);
       document.getElementById("blocks").textContent = fmt(pool.blocks);
-      /* The pool's per-channel hashrate is a short-window share estimate
-         and lags badly for the translator channel; shares are exact. */
-      document.getElementById("clients").innerHTML = pool.clients.map(c => `
-        <tr><td>${c.identity}</td><td class="num">${fmtHash(c.hashrate)}</td>
+      document.getElementById("clients").innerHTML = pool.clients.map(c => {
+        const own = d.pool_user && c.identity === d.pool_user;
+        const hr = own && d.miner && d.miner.hashrate != null ? d.miner.hashrate : c.hashrate;
+        return `
+        <tr><td>${c.identity}${own ? ' <span class="tag ok">sticks</span>' : ''}</td>
+        <td class="num">${fmtHash(hr)}</td>
         <td class="num ok">${fmt(c.shares)}</td>
-        <td class="num ${c.rejected ? "bad" : ""}">${fmt(c.rejected)}</td></tr>`).join("")
-        || '<tr><td colspan="4" class="tag">no clients connected</td></tr>';
+        <td class="num ${c.rejected ? "bad" : ""}">${fmt(c.rejected)}</td></tr>`;
+      }).join("") || '<tr><td colspan="4" class="tag">no clients connected</td></tr>';
     } else {
       document.getElementById("pool-hr").textContent = "pool down";
     }
 
     document.getElementById("tip").textContent = fmt(d.node.tip);
 
-    document.getElementById("boards").innerHTML = d.boards.map(b => `
+    document.getElementById("boards").innerHTML = d.boards.map(b => {
+      const [label, cls] = stickStatus(b);
+      return `
       <tr><td>${b.serial || b.name}</td>
       <td class="num ${tempClass(b.temp_c)}">${b.temp_c == null ? "–" : b.temp_c.toFixed(1)}</td>
       <td class="num">${fmt(b.fan_rpm)}</td>
       <td class="num">${b.power_w == null ? "–" : b.power_w.toFixed(1)}</td>
       <td class="num">${b.current_a == null ? "–" : b.current_a.toFixed(2)}</td>
       <td class="num">${b.voltage_v == null ? "–" : b.voltage_v.toFixed(2)}</td>
-      <td class="num ${coreClass(b.core_mv)}">${b.core_mv == null ? "–" : b.core_mv}</td></tr>`).join("")
-      || '<tr><td colspan="7" class="tag">miner API unavailable</td></tr>';
+      <td class="num ${coreClass(b.core_mv)}">${b.core_mv == null ? "–" : b.core_mv}</td>
+      <td class="num ${cls}">${label}</td></tr>`;
+    }).join("") || '<tr><td colspan="8" class="tag">miner API unavailable</td></tr>';
+
+    const watts = d.boards.reduce((a, b) => a + (b.power_w || 0), 0);
+    const amps = d.boards.reduce((a, b) => a + (b.current_a || 0), 0);
+    const rails = d.boards.map(b => b.core_mv).filter(v => v != null);
+    const lowest = rails.length ? Math.min(...rails) : null;
+    document.getElementById("stick-totals").textContent = d.boards.length
+      ? `${d.boards.length} sticks · ${watts.toFixed(1)} W total · ${amps.toFixed(2)} A total`
+        + (lowest == null ? "" : ` · lowest rail ${lowest} mV`)
+      : "";
 
     const up = Object.entries(d.sources)
       .map(([k, v]) => `${k}:${v ? "up" : "down"}`).join("  ");
