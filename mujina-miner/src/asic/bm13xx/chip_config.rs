@@ -187,6 +187,21 @@ pub fn bm1370() -> ChipConfig {
     }
 }
 
+/// GekkoScience Compac A2 defaults (one BM1370 on a USB stick).
+///
+/// The stick ships at 300 MHz / 270 mV for ~600 GH/s and can be
+/// pushed to about 1 TH/s, which is where the frequency ceiling
+/// comes from. Bring-up starts at the same reset frequency as every
+/// other BM1370 and ramps at the standard step.
+pub fn compac_a2() -> ChipConfig {
+    ChipConfig {
+        default_freq: Frequency::from_mhz(300.0),
+        freq_range: Frequency::from_mhz(56.25)..=Frequency::from_mhz(500.0),
+        nameplate: HashRate::from_gigahashes(600.0),
+        ..bm1370()
+    }
+}
+
 /// PLL search bounds for a BM13xx chip model.
 ///
 /// fb_div and VCO bounds vary by model; the per-model table under

@@ -39,4 +39,16 @@ pub trait VoltageRegulator: Send + Sync {
     ///
     /// The set point keeps its value while the output is disabled.
     async fn get_voltage(&mut self) -> Result<Voltage>;
+
+    /// Re-apply and re-check the set point once the load is real.
+    ///
+    /// `enable` runs before a chain draws its working current, so a
+    /// supply that sags under load passes bring-up and still leaves
+    /// the rail below its set point afterwards. Consumers call this
+    /// after the load is applied. The default implementation has
+    /// nothing to verify: the measured rail is telemetry, and not
+    /// every board reports it.
+    async fn reassert(&mut self) -> Result<()> {
+        Ok(())
+    }
 }

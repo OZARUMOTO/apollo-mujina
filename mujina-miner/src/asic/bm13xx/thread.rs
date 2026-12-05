@@ -753,6 +753,16 @@ where
 
         debug!("Frequency ramping complete");
 
+        // The rail only sees its real load once the PLL is at target: a
+        // supply that sagged under load could pass the bring-up check
+        // and still leave the ASIC starved. Verify it again here, and
+        // fail the board rather than mine a cold die.
+        self.peripherals
+            .voltage_regulator
+            .reassert()
+            .await
+            .context("core rail sagged under load after the frequency ramp")?;
+
         // Final configuration
         self.chip_commands
             .send(RegisterCommand::WriteRegister(WriteRegister {

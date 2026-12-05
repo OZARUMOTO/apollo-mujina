@@ -273,6 +273,13 @@ impl Scheduler {
             uptime_secs: self.stats.start_time.elapsed().as_secs(),
             hashrate: u64::from(self.measured_hashrate()),
             shares_submitted: self.stats.shares_submitted,
+            // A placeholder difficulty would read as a real share, so
+            // report nothing until the first share is in.
+            best_share: if self.stats.shares_submitted == 0 {
+                0.0
+            } else {
+                self.stats.best_share.as_f64()
+            },
             paused: self.paused,
             boards: vec![],
             sources: self
@@ -566,6 +573,14 @@ impl Scheduler {
         // Check if share meets source threshold
         if task_entry.template.share_target.is_met_by(hash) {
             self.stats.shares_submitted += 1;
+
+            // Track the hardest share sent to a source: with solo mining
+            // this is the only view of how close the hardware has come to
+            // a block.
+            if share_difficulty > self.stats.best_share {
+                self.stats.best_share = share_difficulty;
+                info!(difficulty = %share_difficulty, "New best share");
+            }
 
             // Submit share to originating source
             if let Some(source) = self.sources.get(task_entry.source_id) {
@@ -1139,6 +1154,8 @@ impl StartupGate {
 struct MiningStats {
     start_time: std::time::Instant,
     shares_submitted: u64,
+    /// Highest difficulty among shares submitted to a source.
+    best_share: Difficulty,
 }
 
 impl Default for MiningStats {
@@ -1146,6 +1163,7 @@ impl Default for MiningStats {
         Self {
             start_time: std::time::Instant::now(),
             shares_submitted: 0,
+            best_share: Difficulty::from(0),
         }
     }
 }
@@ -1164,6 +1182,7 @@ impl MiningStats {
             uptime = %format_duration(elapsed.as_secs()),
             hashrate = %hashrate_str,
             shares = self.shares_submitted,
+            best_share = %self.best_share,
             "Mining status."
         );
     }

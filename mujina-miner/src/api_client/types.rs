@@ -17,6 +17,11 @@ pub struct MinerTelemetry {
     /// Aggregate hashrate in hashes per second.
     pub hashrate: u64,
     pub shares_submitted: u64,
+    /// Difficulty of the hardest share submitted to a source since
+    /// start. For solo mining this is how close the miner has come to a
+    /// block.
+    #[serde(default)]
+    pub best_share: f64,
     pub paused: bool,
     pub boards: Vec<BoardTelemetry>,
     pub sources: Vec<SourceTelemetry>,

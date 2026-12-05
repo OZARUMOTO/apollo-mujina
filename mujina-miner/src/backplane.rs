@@ -7,7 +7,9 @@
 
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{StreamExt, StreamMap};
 use tokio_util::sync::CancellationToken;
@@ -21,6 +23,16 @@ use crate::{
     tracing::prelude::*,
     transport::{Device, DeviceKey, TransportEvent, UsbDeviceInfo},
 };
+
+/// Attempts to build a board from one USB attach event.
+///
+/// A device that just re-enumerated (a hub power cycle, a re-plug) is
+/// reported on the bus before its driver has published serial nodes, so
+/// the first attempt can legitimately fail. Without a retry the board is
+/// dropped and nothing ever revisits it: the hub is not going to send
+/// another attach event for a device that stayed plugged in.
+const CREATE_ATTEMPTS: u32 = 5;
+const CREATE_BACKOFF_MS: u64 = 500;
 
 /// Board registry that uses inventory to find registered boards.
 pub struct BoardRegistry;
@@ -238,16 +250,14 @@ impl Backplane {
                     "Hash board connected via USB."
                 );
 
-                let conn = match (descriptor.create_fn)(device_info).await {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        error!(
-                            board = descriptor.name,
-                            error = %e,
-                            "Failed to create board"
-                        );
-                        return Ok(());
-                    }
+                let retry_info = device_info.clone();
+                let conn = create_board_with_retry(descriptor.name, move || {
+                    (descriptor.create_fn)(retry_info.clone())
+                })
+                .await;
+
+                let Some(conn) = conn else {
+                    return Ok(());
                 };
 
                 self.start_board(key, conn).await;
@@ -302,6 +312,44 @@ impl Backplane {
     }
 }
 
+/// Builds a board, retrying an attempt that failed.
+///
+/// A USB attach event can arrive before the board's device nodes exist,
+/// so one failure is not conclusive. Retrying here is what lets a stick
+/// that re-enumerated (say the hub was power cycled) come back on its
+/// own; without it the device is dropped and no further attach event is
+/// ever sent for it.
+async fn create_board_with_retry<F>(board: &str, mut create: F) -> Option<BackplaneConnector>
+where
+    F: FnMut() -> BoxFuture<'static, Result<BackplaneConnector>>,
+{
+    let mut attempt = 1;
+    loop {
+        match create().await {
+            Ok(conn) => return Some(conn),
+            Err(e) if attempt < CREATE_ATTEMPTS => {
+                warn!(
+                    board,
+                    error = %e,
+                    attempt,
+                    "Board creation failed, retrying"
+                );
+                attempt += 1;
+                time::sleep(Duration::from_millis(CREATE_BACKOFF_MS)).await;
+            }
+            Err(e) => {
+                error!(
+                    board,
+                    error = %e,
+                    attempts = attempt,
+                    "Failed to create board"
+                );
+                return None;
+            }
+        }
+    }
+}
+
 /// Per-board state the backplane keeps for lifecycle management.
 struct ActiveBoard {
     info: BoardInfo,
@@ -323,8 +371,9 @@ impl ActiveBoard {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::anyhow;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use tokio::{sync::watch, time};
@@ -350,6 +399,30 @@ mod tests {
                 async move { stopped.store(true, Ordering::SeqCst) }
             })),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_board_creation_is_retried() {
+        // The first two attempts fail as they would while macOS is still
+        // publishing the device nodes after a hub power cycle.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+
+        let conn = create_board_with_retry("Test Board", move || {
+            let nth = counter.fetch_add(1, Ordering::SeqCst);
+            let stopped = Arc::new(AtomicBool::new(false));
+            Box::pin(async move {
+                if nth < 2 {
+                    Err(anyhow!("device node not published yet"))
+                } else {
+                    Ok(test_board(&stopped))
+                }
+            })
+        })
+        .await;
+
+        assert!(conn.is_some(), "board not created after transient failure");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3, "unexpected attempt count");
     }
 
     #[tokio::test(start_paused = true)]

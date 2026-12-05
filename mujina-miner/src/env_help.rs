@@ -147,13 +147,23 @@ const GROUPS: &[EnvGroup] = &[
     },
     EnvGroup {
         title: "Hardware",
-        vars: &[EnvVar {
-            name: "MUJINA_USB_DISABLE",
-            summary: "Set to any value to skip USB board discovery, useful for \
-                      CPU-only runs.",
-            default: Some("unset enables USB discovery"),
-            example: None,
-        }],
+        vars: &[
+            EnvVar {
+                name: "MUJINA_USB_DISABLE",
+                summary: "Set to any value to skip USB board discovery, useful for \
+                          CPU-only runs.",
+                default: Some("unset enables USB discovery"),
+                example: None,
+            },
+            EnvVar {
+                name: "MUJINA_GEKKO_FREQ_MHZ",
+                summary: "Hash frequency for GekkoScience Compac A2 sticks, \
+                          clamped to the chip's 56.25-500 MHz range. Raise it \
+                          only as far as the USB port's current budget allows.",
+                default: Some("300"),
+                example: Some("400"),
+            },
+        ],
     },
     EnvGroup {
         title: "Logging",

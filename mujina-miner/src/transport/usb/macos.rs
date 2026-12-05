@@ -74,13 +74,26 @@ pub async fn get_serial_ports(device_path: &str, expected: usize) -> Result<Vec<
     );
 }
 
+/// One candidate tty node for a device, tagged with the USB interface
+/// it serves so channels can be ordered and duplicate drivers collapsed.
+struct PortEntry {
+    /// `bInterfaceNumber` of the interface this node belongs to.
+    interface: Option<i64>,
+    /// Whether this node was published by macOS's built-in serial driver.
+    apple_legacy: bool,
+    callout: String,
+}
+
+/// Base name macOS's built-in serial driver gives its tty nodes.
+const LEGACY_SLCOM_BASE_NAME: &str = "usbserial-";
+
 fn find_serial_ports_blocking(device_path: &str) -> Result<Vec<String>> {
     let location_id = device_path
         .strip_prefix("IOKit:0x")
         .and_then(|s| u32::from_str_radix(s, 16).ok())
         .with_context(|| format!("invalid IOKit device path: {}", device_path))?;
 
-    let mut ports = Vec::new();
+    let mut entries: Vec<PortEntry> = Vec::new();
 
     // SAFETY: IOServiceMatching returns a CFMutableDictionaryRef
     // following the Create Rule.  IOServiceGetMatchingServices
@@ -114,7 +127,12 @@ fn find_serial_ports_blocking(device_path: &str) -> Result<Vec<String>> {
         if let Some(callout) = get_string_property(entry, "IOCalloutDevice")
             && parent_has_location_id(entry, location_id)
         {
-            ports.push(callout);
+            entries.push(PortEntry {
+                interface: parent_number_property(entry, "bInterfaceNumber"),
+                apple_legacy: get_string_property(entry, "IOTTYBaseName").as_deref()
+                    == Some(LEGACY_SLCOM_BASE_NAME),
+                callout,
+            });
         }
 
         // SAFETY: entry is a valid io_object_t returned by
@@ -126,8 +144,59 @@ fn find_serial_ports_blocking(device_path: &str) -> Result<Vec<String>> {
     // IOServiceGetMatchingServices; we are done iterating.
     unsafe { IOObjectRelease(iterator) };
 
-    ports.sort();
+    // Order by interface number, so channel 0 is stable regardless of
+    // how the bound driver named the nodes.
+    entries.sort_by(|a, b| {
+        a.interface
+            .unwrap_or(i64::MAX)
+            .cmp(&b.interface.unwrap_or(i64::MAX))
+            .then_with(|| a.apple_legacy.cmp(&b.apple_legacy))
+            .then_with(|| a.callout.cmp(&b.callout))
+    });
+
+    // One node per interface. A vendor dext claims the interface but
+    // macOS's built-in driver leaves its own node attached to the same
+    // interface, so both answer to this location ID while only one of
+    // them carries data. The vendor node sorts first, so it wins.
+    let mut ports = Vec::new();
+    let mut previous: Option<i64> = None;
+    for entry in entries {
+        if let Some(interface) = entry.interface {
+            if previous == Some(interface) {
+                continue;
+            }
+            previous = Some(interface);
+        }
+        ports.push(entry.callout);
+    }
+
     Ok(ports)
+}
+
+/// Read a numeric property from the nearest ancestor of an IORegistry
+/// entry, searching parents recursively.
+fn parent_number_property(entry: io_object_t, key: &str) -> Option<i64> {
+    let cf_key = CFString::new(key);
+    // SAFETY: entry is a valid io_object_t.  The returned CFTypeRef
+    // follows the Create Rule (caller must release).
+    let value = unsafe {
+        IORegistryEntrySearchCFProperty(
+            entry,
+            c"IOService".as_ptr(),
+            cf_key.as_concrete_TypeRef() as *const _,
+            kCFAllocatorDefault,
+            kIORegistryIterateParents | kIORegistryIterateRecursively,
+        )
+    };
+
+    if value.is_null() {
+        return None;
+    }
+
+    // SAFETY: value is a non-null CFTypeRef that we own per the
+    // Create Rule; wrap_under_create_rule takes ownership.
+    let cf: CFType = unsafe { TCFType::wrap_under_create_rule(value as *const _) };
+    cf.downcast::<CFNumber>().and_then(|n| n.to_i64())
 }
 
 /// Check whether any parent of `entry` has the given IOKit

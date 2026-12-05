@@ -82,7 +82,7 @@ impl fmt::Display for DevicePath {
 }
 
 /// Information about a discovered USB device.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct UsbDeviceInfo {
     /// USB vendor ID
     pub vid: u16,
