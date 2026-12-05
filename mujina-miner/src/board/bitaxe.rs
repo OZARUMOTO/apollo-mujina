@@ -1,4 +1,4 @@
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use std::{
     fmt,
@@ -167,6 +167,7 @@ async fn create_from_usb(device: UsbDeviceInfo, firmware: Firmware) -> Result<Ba
     let peripherals = BoardPeripherals {
         reset_line: Box::new(reset_line),
         voltage_regulator: Box::new(voltage_regulator),
+        bring_up: None,
     };
 
     let thread = BM13xxThread::new(
@@ -275,7 +276,6 @@ impl BitaxeDevice {
             board_name,
             board_model: "Bitaxe Gamma",
             board_serial: self.serial_number.clone(),
-            bad_thermal_count: 0,
             reset_line: self.reset_line.clone(),
         };
         tokio::spawn(monitor.run(telemetry_tx, cancel))
@@ -295,9 +295,6 @@ struct BitaxeMonitor {
     board_name: String,
     board_model: &'static str,
     board_serial: Option<String>,
-    /// Consecutive bad thermal readings (I2C error, out-of-range, or
-    /// above emergency threshold). Triggers emergency shutdown.
-    bad_thermal_count: u32,
     reset_line: BitaxeResetLine,
 }
 
@@ -327,21 +324,11 @@ impl BitaxeMonitor {
         }
     }
 
-    /// Run one monitoring cycle. Returns `Err` on thermal emergency.
+    /// Run one monitoring cycle.
     ///
-    /// Reads all sensors, classifies the temperature reading, publishes
-    /// telemetry, and logs a periodic summary.
-    ///
-    /// Temperature readings fall into four categories:
-    /// - I2C errors or diode faults: no temperature available.
-    /// - Out of plausible range (outside 0..120 C): implausible,
-    ///   treated as a bad reading.
-    /// - Above the emergency threshold: valid but dangerous.
-    /// - Normal: valid and safe, resets the bad-reading counter.
-    ///
-    /// Any category except normal increments a consecutive
-    /// bad-reading counter. After BAD_READING_LIMIT consecutive
-    /// bad readings, the board shuts down.
+    /// Reads all sensors, publishes telemetry, and logs a periodic
+    /// summary. Temperature is reported, never acted on: this miner does
+    /// not throttle or shut a board down on heat.
     async fn monitor_tick(
         &mut self,
         tx: &watch::Sender<BoardTelemetry>,
@@ -378,12 +365,10 @@ impl BitaxeMonitor {
 
         const EXPECTED_MIN_C: f32 = 0.0;
         const EXPECTED_MAX_C: f32 = 120.0;
-        const EMERGENCY_TEMP_C: f32 = 80.0;
-        const BAD_READING_LIMIT: u32 = 3;
         // The EMC2101 measures temperature via a diode on the ASIC
         // die. When the ASIC comes out of reset, the resulting
         // electrical transient corrupts the first few ADC conversions.
-        // Wait for the measurement to settle before trusting readings.
+        // Wait for the measurement to settle before reporting readings.
         const DIODE_SETTLE: Duration = Duration::from_millis(500);
         let diode_ready = self
             .reset_line
@@ -393,49 +378,18 @@ impl BitaxeMonitor {
         let asic_temp = if diode_ready {
             match raw_temp {
                 Ok(t) if !(EXPECTED_MIN_C..=EXPECTED_MAX_C).contains(&t) => {
-                    self.bad_thermal_count += 1;
                     trace!(temp_c = t, "Discarding out-of-range temperature reading");
                     None
                 }
-                Ok(t) if t >= EMERGENCY_TEMP_C => {
-                    self.bad_thermal_count += 1;
-                    warn!(
-                        temp_c = t,
-                        consecutive = self.bad_thermal_count,
-                        "Temperature above emergency threshold"
-                    );
-                    Some(t)
-                }
-                Ok(t) => {
-                    self.bad_thermal_count = 0;
-                    Some(t)
-                }
+                Ok(t) => Some(t),
                 Err(e) => {
-                    self.bad_thermal_count += 1;
                     warn!("Temperature read failed: {}", e);
                     None
                 }
             }
         } else {
-            self.bad_thermal_count = 0;
             None
         };
-
-        // Without reliable temperature readings we cannot operate
-        // safely. Shut down the board.
-        if self.bad_thermal_count >= BAD_READING_LIMIT {
-            error!(
-                consecutive = self.bad_thermal_count,
-                "THERMAL EMERGENCY: shutting down board"
-            );
-            if let Err(e) = self.emc2101.lock().await.set_fan_speed(Percent::FULL).await {
-                error!("Failed to set fan speed: {}", e);
-            }
-            bail!(
-                "thermal emergency after {} consecutive bad readings",
-                self.bad_thermal_count
-            );
-        }
 
         // Publish telemetry
         let _ = tx.send(BoardTelemetry {

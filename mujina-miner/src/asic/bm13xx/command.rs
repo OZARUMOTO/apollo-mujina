@@ -44,6 +44,11 @@ pub enum RegisterCommand {
     ChainInactive(ChainInactive),
     ReadRegister(ReadRegister),
     WriteRegister(WriteRegister),
+    /// A complete frame to put on the wire unchanged.
+    ///
+    /// Board bring-up sequences ported from a vendor driver already
+    /// carry their preamble and checksum, so they bypass framing.
+    Raw(Vec<u8>),
 }
 
 impl RegisterCommand {
@@ -53,6 +58,7 @@ impl RegisterCommand {
             Self::ChainInactive(c) => c.encode(dst),
             Self::ReadRegister(c) => c.encode(dst),
             Self::WriteRegister(c) => c.encode(dst),
+            Self::Raw(bytes) => dst.put_slice(bytes),
         }
     }
 }

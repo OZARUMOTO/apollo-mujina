@@ -181,6 +181,13 @@ struct ThreadEntry {
     /// Hashrate the thread declared via `ExpectedHashRate`, `None` until its
     /// first report.
     expected: Option<HashRate>,
+
+    /// When this thread may be handed work again, if it failed the last
+    /// attempt. A stick whose chain will not come up still costs a
+    /// hand-off timeout on every job, and the scheduler is the only
+    /// consumer of the share channels: while it waits, the healthy
+    /// sticks' share queues fill and their shares are dropped.
+    retry_after: Option<tokio::time::Instant>,
 }
 
 /// Core scheduler state.
@@ -255,11 +262,14 @@ impl Scheduler {
         self.expected_hashrate()
     }
 
-    /// Threads eligible for work: those that have reported an expected hashrate.
+    /// Threads eligible for work: those that have reported an expected
+    /// hashrate and are not parked after a failed hand-off.
     fn eligible_thread_ids(&self) -> impl Iterator<Item = ThreadId> + '_ {
+        let now = tokio::time::Instant::now();
         self.threads
             .iter()
             .filter(|(_, entry)| entry.expected.is_some())
+            .filter(move |(_, entry)| entry.retry_after.is_none_or(|at| at <= now))
             .map(|(id, _)| id)
     }
 
@@ -523,7 +533,10 @@ impl Scheduler {
 
             if let Err(e) = result {
                 error!(thread = %entry.thread.name(), error = %e, "Failed to assign task");
+                // Park it briefly so one dead stick cannot starve the rig.
+                entry.retry_after = Some(tokio::time::Instant::now() + UNHEALTHY_RETRY);
             } else {
+                entry.retry_after = None;
                 let task_id = self.tasks.insert(TaskEntry {
                     source_id,
                     template: template.clone(),
@@ -723,6 +736,7 @@ impl Scheduler {
             thread,
             hashrate: HashrateEstimator::new(HASHRATE_WINDOW),
             expected: None,
+            retry_after: None,
         });
         self.startup_gate.record_registered();
         thread_events.insert(thread_id, ReceiverStream::new(event_rx));
@@ -1033,6 +1047,15 @@ async fn send_hashrate_updates(updates: Vec<(mpsc::Sender<SourceCommand>, HashRa
         let _ = sender.send(SourceCommand::UpdateHashRate(hashrate)).await;
     }
 }
+
+/// How long a thread is parked after it fails to take a job.
+///
+/// Long enough that a stick which cannot bring its chain up stops costing
+/// the scheduler a hand-off timeout on every job, short enough that one
+/// which recovers (or is replugged) is back at work quickly, and short
+/// enough that a healthy thread parked by a transient failure keeps
+/// hashing a job that is still current.
+const UNHEALTHY_RETRY: Duration = Duration::from_secs(20);
 
 /// Threshold for warning about high share difficulty.
 ///

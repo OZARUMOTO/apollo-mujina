@@ -201,6 +201,15 @@ const TASK_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 /// must cost a bounded stall, not the whole miner.
 const TASK_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How many reset-and-enumerate attempts a chain gets at bring-up.
+///
+/// One pulse is not always enough: a chip left latched in reset by an
+/// earlier bring-up, or one that comes up more slowly than the first
+/// settle allows, answers nothing on the first try and needs another.
+/// Without a retry the stick stays at "found 0 chips" until it is
+/// physically unplugged.
+const CHAIN_ENUM_ATTEMPTS: u32 = 4;
+
 /// Hands a task to a thread actor and waits, within limits, for it to act.
 ///
 /// The scheduler is the only consumer of the share channels, so it must never
@@ -579,6 +588,57 @@ where
         &mut self,
         register_responses: &mut mpsc::Receiver<RegisterResponse>,
     ) -> Result<()> {
+        // A board with a vendor bring-up sequence runs it verbatim: power
+        // the rail, release reset, send the sequence, and stop. The
+        // generic enumeration and register writes below would overwrite
+        // the state that sequence just established.
+        if let Some(steps) = self.peripherals.bring_up.take() {
+            debug!(
+                steps = steps.len(),
+                "Running the board's bring-up sequence"
+            );
+
+            self.peripherals
+                .voltage_regulator
+                .enable()
+                .await
+                .context("failed to enable core voltage")?;
+            time::sleep(Duration::from_millis(500)).await;
+
+            self.peripherals
+                .reset_line
+                .release()
+                .await
+                .context("failed to release chip reset")?;
+            time::sleep(Duration::from_millis(200)).await;
+
+            for step in steps {
+                self.chip_commands
+                    .send(RegisterCommand::Raw(step.frame))
+                    .await
+                    .map_err(|e| anyhow!("bring-up frame failed: {e}"))?;
+                time::sleep(step.delay).await;
+            }
+
+            // The version-rolling mask is what switches the chips to the
+            // 11-byte reply format the codec parses; without it nonces
+            // arrive in a shape the reader drops.
+            debug!("Configuring version mask");
+            for _ in 1..=3 {
+                self.chip_commands
+                    .send(RegisterCommand::WriteRegister(WriteRegister {
+                        destination: Destination::Broadcast,
+                        register: Register::MidstateConfig(MidstateConfig::full_rolling()),
+                    }))
+                    .await
+                    .context("failed to send version mask")?;
+                time::sleep(Duration::from_millis(5)).await;
+            }
+
+            info!("Board bring-up sequence complete");
+            return Ok(());
+        }
+
         // Power the core rail before releasing reset
         debug!("Enabling core voltage");
         self.peripherals
@@ -588,46 +648,70 @@ where
             .context("failed to enable core voltage")?;
         time::sleep(Duration::from_millis(500)).await;
 
-        // Release the chips from reset
-        debug!("Releasing chip reset");
-        self.peripherals
-            .reset_line
-            .release()
-            .await
-            .context("failed to release chip reset")?;
+        // Release reset, then enumerate against the declared topology,
+        // retrying with a longer settle each time: a chip that missed the
+        // first release comes up on a later one instead of parking the
+        // stick at "found 0 chips".
+        //
+        // Only `release` is used, exactly as before the retry existed. The
+        // latch lines include the regulator enable, so driving them to the
+        // asserted state at bring-up is not something this board has ever
+        // needed and it changed behaviour on a stick that was working.
+        let declared = self.chain.chip_count();
+        let mut attempt = 0;
+        let replies = loop {
+            attempt += 1;
 
-        time::sleep(Duration::from_millis(200)).await;
-
-        // Send version mask configuration (3 times)
-        debug!("Configuring version mask");
-        for _ in 1..=3 {
-            self.chip_commands
-                .send(RegisterCommand::WriteRegister(WriteRegister {
-                    destination: Destination::Broadcast,
-                    register: Register::MidstateConfig(MidstateConfig::full_rolling()),
-                }))
+            self.peripherals
+                .reset_line
+                .release()
                 .await
-                .context("failed to send version mask")?;
-            time::sleep(Duration::from_millis(5)).await;
-        }
+                .context("failed to release chip reset")?;
 
-        time::sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(200) * attempt).await;
 
-        // Enumerate the chips and check them against the declared
-        // topology. The version mask above switched the chips to the
-        // 11-byte response format the codec parses.
-        debug!("Enumerating chips");
-        let replies = RegisterClient::new(&mut self.chip_commands, register_responses)
-            .broadcast_read(RegisterAddress::ChipId)
-            .await
-            .context("chip enumeration failed")?;
-        if replies.len() != self.chain.chip_count() {
-            bail!(
-                "found {} chips, declared topology has {}",
-                replies.len(),
-                self.chain.chip_count()
+            // Send version mask configuration (3 times)
+            debug!("Configuring version mask");
+            for _ in 1..=3 {
+                self.chip_commands
+                    .send(RegisterCommand::WriteRegister(WriteRegister {
+                        destination: Destination::Broadcast,
+                        register: Register::MidstateConfig(MidstateConfig::full_rolling()),
+                    }))
+                    .await
+                    .context("failed to send version mask")?;
+                time::sleep(Duration::from_millis(5)).await;
+            }
+
+            time::sleep(Duration::from_millis(10)).await;
+
+            // Enumerate the chips and check them against the declared
+            // topology. The version mask above switched the chips to the
+            // 11-byte response format the codec parses.
+            debug!("Enumerating chips");
+            let replies = RegisterClient::new(&mut self.chip_commands, register_responses)
+                .broadcast_read(RegisterAddress::ChipId)
+                .await
+                .context("chip enumeration failed")?;
+
+            if replies.len() == declared {
+                break replies;
+            }
+
+            warn!(
+                found = replies.len(),
+                declared,
+                attempt,
+                "Chip enumeration mismatch; pulsing reset again"
             );
-        }
+            if attempt >= CHAIN_ENUM_ATTEMPTS {
+                bail!(
+                    "found {} chips, declared topology has {}",
+                    replies.len(),
+                    declared
+                );
+            }
+        };
         debug!(chips = replies.len(), "Chip enumeration complete");
 
         // Pre-configuration registers
@@ -1367,6 +1451,7 @@ mod tests {
         let peripherals = BoardPeripherals {
             reset_line: Box::new(MockResetLine(flags.clone())),
             voltage_regulator: Box::new(MockRegulator(flags.clone())),
+            bring_up: None,
         };
         let (shutdown_tx, shutdown_rx) = watch::channel(());
 

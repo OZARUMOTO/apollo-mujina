@@ -30,6 +30,18 @@ impl Encoder<RegisterCommand> for FrameCodec {
 
     fn encode(&mut self, command: RegisterCommand, dst: &mut BytesMut) -> Result<(), Self::Error> {
         const PREAMBLE: [u8; 2] = [0x55, 0xaa];
+
+        // Board bring-up frames are already framed; send them as they are.
+        if let RegisterCommand::Raw(frame) = command {
+            dst.put_slice(&frame);
+            trace!(
+                bytes = frame.len(),
+                frame = %HexBytes(&frame),
+                "TX BM13xx (raw)"
+            );
+            return Ok(());
+        }
+
         dst.put_slice(&PREAMBLE);
 
         let start_pos = dst.len();

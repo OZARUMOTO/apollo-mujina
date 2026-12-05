@@ -47,7 +47,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use nusb::transfer::{ControlOut, ControlType, Recipient};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, watch};
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::codec::{FramedRead, FramedWrite};
@@ -58,7 +58,7 @@ use crate::{
     asic::{
         bm13xx::{
             self, chip_config,
-            peripherals::{BoardPeripherals, ResetLine},
+            peripherals::{BoardPeripherals, BringUpStep, ResetLine},
             register::ChipModel,
             thread::BM13xxThread,
             topology::TopologySpec,
@@ -69,13 +69,14 @@ use crate::{
     tracing::prelude::*,
     transport::{
         UsbDeviceInfo,
-        serial::{SerialControl, SerialReader, SerialStream, SerialWriter},
+        serial::{SerialControl, SerialStream},
     },
     types::{Temperature, Voltage},
 };
 
 use super::{
     BackplaneConnector, BoardInfo,
+    gekko_usb::{self, UsbUart},
     pattern::{Match, StringMatch},
 };
 
@@ -91,8 +92,8 @@ const MCU_BAUD: u32 = 115_200;
 
 /// How long to wait for the MCU to answer a command.
 ///
-/// The MCU replies in a few milliseconds, but a bridged stick reaches it
-/// through a pseudo-terminal hop, and under load a short deadline turns a
+/// The MCU replies in a few milliseconds, but the reply crosses a USB
+/// bulk transfer the host has to schedule, and under load a short deadline turns a
 /// slow reply into a failed bring-up. That matters because bring-up stops
 /// between enabling the rail and releasing the chip reset: a timeout there
 /// leaves the ASIC powered but in reset, which reads as `found 0 chips` and
@@ -105,13 +106,21 @@ const CP210X_WRITE_LATCH: u16 = 0x37e1;
 /// GPIO mask for the three latch lines the board uses.
 const LATCH_MASK: u8 = 0x07;
 /// All three lines high: ASIC in reset, regulator disabled.
-const LATCH_CHIPS_OFF: u8 = 0x07;
+const LATCH_CHIPS_OFF: u8 = gekko_usb::LATCH_HOLD;
 /// All three lines low: ASIC out of reset, regulator enabled.
-const LATCH_CHIPS_ON: u8 = 0x00;
+const LATCH_CHIPS_ON: u8 = gekko_usb::LATCH_RUN;
 
 /// Core voltage the MCU is given at bring-up: 270 mV, the setting
 /// GekkoScience ships and the highest they recommend.
 const DEFAULT_CORE_MV: u16 = 270;
+
+/// Cores per BM1370, from cgminer's `BM1370` table. With the chip count
+/// it decides the ticket mask the chain is given.
+const COMPAC_A2_CORES: u32 = 2048;
+
+/// Tachometer reading at or above which the fan is full speed. `F100`
+/// measures about 6700 rpm on these sticks.
+const FAN_FULL_RPM: u32 = 5_000;
 
 /// How long to wait for the CP2105 nodes after a USB attach event: 30
 /// checks 200 ms apart, so six seconds.
@@ -149,10 +158,10 @@ inventory::submit! {
 //
 // The ROM can only be written once, and a stick that reports
 // `0000:0000` matches no CP210x driver, so macOS never publishes a tty
-// for it. The UARTs still work, so such a stick is driven through a
-// user-space bridge and its channels are supplied in
-// `MUJINA_GEKKO_PORTS`. The product string comes from the same ROM and
-// survives, which is what identifies the device here.
+// for it. Its UARTs still work over the bulk endpoints, so such a stick
+// is opened straight off USB (see `gekko_usb`) with no bridge and no
+// device node. The product string comes from the same ROM and survives,
+// which is what identifies the device here.
 inventory::submit! {
     crate::board::BoardDescriptor {
         pattern: crate::board::pattern::BoardPattern {
@@ -184,29 +193,6 @@ struct CompacA2Ports {
 /// that finds nothing, the CP2105's serial-derived names are used, where
 /// `GS-10100067` becomes `/dev/cu.usbserial-GS_101000670` and `...671`.
 async fn serial_ports_for(device: &UsbDeviceInfo, serial: &str) -> Result<CompacA2Ports> {
-    if let Some(ports) = bridged_ports(serial) {
-        // The bridge creates its PTYs and links on its own schedule, which
-        // may be after this process enumerated the device, so wait the same
-        // way the driver path does.
-        for attempt in 1..=PORT_APPEAR_ATTEMPTS {
-            let ready = std::path::Path::new(&ports.asic).exists()
-                && std::path::Path::new(&ports.telemetry).exists();
-            if ready {
-                info!(
-                    serial = %serial,
-                    asic = %ports.asic,
-                    telemetry = %ports.telemetry,
-                    "Compac A2 channels supplied out of band"
-                );
-                return Ok(ports);
-            }
-            if attempt < PORT_APPEAR_ATTEMPTS {
-                time::sleep(Duration::from_millis(PORT_APPEAR_DELAY_MS)).await;
-            }
-        }
-        bail!("bridged channels for {serial} never appeared");
-    }
-
     let stem = serial.replace('-', "_");
 
     #[cfg(target_os = "macos")]
@@ -284,50 +270,6 @@ async fn serial_ports_for(device: &UsbDeviceInfo, serial: &str) -> Result<Compac
     }
 }
 
-/// Channels handed to this process instead of discovered from a driver.
-///
-/// `MUJINA_GEKKO_PORTS="GS-10100071=/path/asic,/path/telemetry"` maps a
-/// serial to both CP2105 channels; entries are separated by `;`. This is
-/// how a stick whose one-time ROM carries a blank USB ID is driven: it
-/// gets no tty from any driver, so a user-space bridge owns its bulk
-/// endpoints and exposes them as PTYs.
-fn bridged_ports(serial: &str) -> Option<CompacA2Ports> {
-    if let Ok(raw) = std::env::var("MUJINA_GEKKO_PORTS") {
-        for entry in raw.split(';') {
-            let Some((key, paths)) = entry.split_once('=') else {
-                continue;
-            };
-            if key.trim() != serial {
-                continue;
-            }
-            let mut parts = paths.split(',');
-            let (Some(asic), Some(telemetry)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            let (asic, telemetry) = (asic.trim(), telemetry.trim());
-            if asic.is_empty() || telemetry.is_empty() {
-                continue;
-            }
-            return Some(CompacA2Ports {
-                asic: asic.to_string(),
-                telemetry: telemetry.to_string(),
-            });
-        }
-    }
-
-    // The bridge publishes one link pair per stick it owns, so a stick it
-    // is driving is found without naming its serial anywhere.
-    let dir = std::env::var("MUJINA_GEKKO_PTY_DIR")
-        .unwrap_or_else(|_| "/tmp/gekko-pty".to_string());
-    let asic = format!("{dir}/{serial}.asic");
-    let telemetry = format!("{dir}/{serial}.tel");
-    if std::path::Path::new(&asic).exists() || std::path::Path::new(&telemetry).exists() {
-        return Some(CompacA2Ports { asic, telemetry });
-    }
-
-    None
-}
-
 /// Drives the CP2105 GPIO latch that gates the ASIC's reset line.
 ///
 /// The transfer is a single vendor request to interface 0 with a
@@ -336,18 +278,33 @@ fn bridged_ports(serial: &str) -> Option<CompacA2Ports> {
 /// by the hash thread while the reset line is released.
 struct CompacA2ResetLine {
     serial: String,
-    /// True when a user-space bridge owns the bulk endpoints and has
-    /// already pulsed the latch at startup.
-    bridged: bool,
+    /// Set when the channels come straight off USB: the latch is issued
+    /// on the device handle the UART already holds.
+    usb: Option<gekko_usb::LatchHandle>,
 }
 
 impl CompacA2ResetLine {
+    fn tty(serial: &str) -> Self {
+        Self {
+            serial: serial.to_string(),
+            usb: None,
+        }
+    }
+
+    fn usb(serial: &str, latch: gekko_usb::LatchHandle) -> Self {
+        Self {
+            serial: serial.to_string(),
+            usb: Some(latch),
+        }
+    }
+
     async fn set_latch(&self, state: u8) -> Result<()> {
-        if self.bridged {
+        if let Some(latch) = &self.usb {
+            latch.set(state).await?;
             debug!(
                 serial = %self.serial,
                 state = %format!("0x{state:02x}"),
-                "CP2105 latch left to the bridge"
+                "CP2105 GPIO latch written over USB"
             );
             return Ok(());
         }
@@ -407,30 +364,43 @@ impl ResetLine for CompacA2ResetLine {
 /// unread bytes first: replies are fixed-size and unsolicited, so a
 /// leftover byte would otherwise shift the next reply.
 struct Mcu {
-    reader: SerialReader,
-    writer: SerialWriter,
+    reader: Box<dyn AsyncRead + Unpin + Send>,
+    writer: Box<dyn AsyncWrite + Unpin + Send>,
     /// Holds the shared channel configuration; the two halves borrow it.
-    _control: SerialControl,
+    /// Only the tty path needs it.
+    _control: Option<SerialControl>,
 }
 
 impl Mcu {
+    /// Builds the MCU channel over any transport that supplies the two
+    /// directions, such as the raw-USB UART.
+    fn from_parts(
+        reader: Box<dyn AsyncRead + Unpin + Send>,
+        writer: Box<dyn AsyncWrite + Unpin + Send>,
+    ) -> Self {
+        Self {
+            reader,
+            writer,
+            _control: None,
+        }
+    }
+
     fn open(path: &str) -> Result<Self> {
         // A restart can overlap the previous instance still holding the
         // call-out device, which fails the open until it exits.
         //
         // This uses the project's own tty layer rather than
-        // `tokio_serial`: serialport's macOS backend sets the baud with
-        // the `IOSSIOSPEED` ioctl, which a pseudo-terminal rejects, and a
-        // bridged stick's channels are ptys.
+        // `tokio_serial`, whose macOS backend sets the baud with the
+        // `IOSSIOSPEED` ioctl.
         let mut last_error = None;
         for attempt in 0..10 {
             match SerialStream::new(path, MCU_BAUD) {
                 Ok(port) => {
                     let (reader, writer, control) = port.split();
                     return Ok(Self {
-                        reader,
-                        writer,
-                        _control: control,
+                        reader: Box::new(reader),
+                        writer: Box::new(writer),
+                        _control: Some(control),
                     });
                 }
                 Err(e) => {
@@ -475,6 +445,15 @@ impl Mcu {
             .map_err(|_| anyhow!("MCU did not answer {command:?}"))?
             .context("reading MCU reply")?;
         Ok(reply[0])
+    }
+
+    /// Sets the fan duty cycle, 0..=100.
+    ///
+    /// cgminer's `gsa2_set_fan` sends `F` followed by the percentage as a
+    /// raw byte and reads one reply byte.
+    async fn set_fan_percent(&mut self, percent: u8) -> Result<u8> {
+        // The MCU echoes the requested percentage on success.
+        self.command(&[b'F', percent.min(100)]).await
     }
 
     /// Reads the seven-byte telemetry block.
@@ -597,6 +576,14 @@ impl VoltageRegulator for CompacA2Regulator {
     async fn enable(&mut self) -> Result<()> {
         let target_mv = self.setpoint_mv;
         let rail_mv = self.raise().await?;
+
+        // cgminer puts the fan at 100% here: the rail is up but the chips
+        // are still in reset. The MCU ignores the command once the chain
+        // is hashing, so this window is the only one that takes.
+        if let Err(e) = self.mcu.lock().await.set_fan_percent(100).await {
+            warn!(error = %e, "Could not set the board fan to 100%");
+        }
+
         self.enabled = true;
         if !Self::rail_ok(rail_mv, target_mv) {
             warn!(
@@ -688,8 +675,14 @@ impl McuTelemetry {
             iin_ma: (scale(reply[1]) * Self::IIN_FULL_A * 1000.0) as u16,
             // Divided by two: one sense channel covers both halves.
             vout_mv: (scale(reply[2]) * Self::VOUT_FULL_V / 2.0 * 1000.0) as u16,
-            // The die diode spans -50..125 C across the byte's range.
-            die_temp_c: reply[4] as f32 * 175.0 / 255.0 - 50.0,
+            // cgminer's `telem_totemp`: the diode spans -50..125 C over
+            // counts 0..218 (not the full byte), 0 means "no reading" and
+            // anything above 218 saturates at 125 C.
+            die_temp_c: match reply[4] {
+                0 => f32::NAN,
+                ch if ch > 218 => 125.0,
+                ch => ch as f32 * (175.0 / 218.0) - 50.0,
+            },
             // 30 rpm per count.
             fan_rpm: reply[6] as u32 * 30,
         })
@@ -708,9 +701,10 @@ async fn monitor_mcu(
     counters: Arc<crate::types::ShareCounters>,
     cancel: CancellationToken,
 ) {
-    let mut tick = time::interval(Duration::from_secs(5));
+    let mut tick = time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_log = time::Instant::now();
+
 
     loop {
         tokio::select! {
@@ -729,6 +723,18 @@ async fn monitor_mcu(
                     warn!("unparsable telemetry from board MCU");
                     continue;
                 };
+
+                // cgminer holds the fan at 100%, and the MCU drops back
+                // to its own curve whenever the chain is re-initialised,
+                // so re-assert it while the tachometer reads below full.
+                // cgminer holds the fan at 100%; re-assert it whenever
+                // the firmware drops back to its own curve.
+                if t.vout_mv > 200 && t.fan_rpm < FAN_FULL_RPM {
+                    let mut mcu = mcu.lock().await;
+                    if let Err(e) = mcu.set_fan_percent(100).await {
+                        warn!(error = %e, "Could not set the board fan to 100%");
+                    }
+                }
 
                 let input_watts = t.vin_mv as f32 / 1000.0 * t.iin_ma as f32 / 1000.0;
 
@@ -824,45 +830,112 @@ async fn create_from_usb(device: UsbDeviceInfo) -> Result<BackplaneConnector> {
         .serial_number
         .clone()
         .context("Compac A2 reported no USB serial number")?;
-    let ports = serial_ports_for(&device, &serial).await?;
+    let codec = || bm13xx::FrameCodec::new(ChipModel::BM1370);
 
-    debug!(
-        serial = %serial,
-        asic = %ports.asic,
-        telemetry = %ports.telemetry,
-        "Opening Compac A2 channels"
-    );
+    // A stick whose one-time ROM reports a blank vendor and product ID
+    // matches no driver, so no tty exists for it.
+    let blank_usb_id = device.vid == 0 && device.pid == 0;
+
+    // The bulk-endpoint path is the one cgminer always takes, and on this
+    // rig a stick's tty can stop delivering chip replies while its raw
+    // UARTs still answer, so prefer USB and only fall back to a tty.
+    let raw_usb = async {
+        let asic_uart =
+            UsbUart::open(&serial, gekko_usb::ASIC_INTERFACE, gekko_usb::LINE_CTL_ASIC).await?;
+        let reset_line = CompacA2ResetLine::usb(&serial, asic_uart.latch());
+        let (asic_reader, asic_writer) = asic_uart.into_split();
+
+        let mcu_uart =
+            UsbUart::open(&serial, gekko_usb::MCU_INTERFACE, gekko_usb::LINE_CTL_MCU).await?;
+        let (mcu_reader, mcu_writer) = mcu_uart.into_split();
+
+        Ok::<_, anyhow::Error>((
+            reset_line,
+            FramedRead::new(
+                Box::new(asic_reader) as Box<dyn AsyncRead + Unpin + Send>,
+                codec(),
+            ),
+            FramedWrite::new(
+                Box::new(asic_writer) as Box<dyn AsyncWrite + Unpin + Send>,
+                codec(),
+            ),
+            Mcu::from_parts(Box::new(mcu_reader), Box::new(mcu_writer)),
+        ))
+    }
+    .await;
+
+    let (mut reset_line, chip_responses, chip_commands, mcu) = match raw_usb {
+        Ok(channels) => {
+            info!(serial = %serial, "Opening Compac A2 channels over raw USB");
+            channels
+        }
+        Err(e) if blank_usb_id => {
+            return Err(e.context("opening the blank-ID Compac A2 over raw USB"))
+        }
+        Err(e) => {
+            debug!(
+                serial = %serial, error = %e,
+                "Raw USB path unavailable; using the tty"
+            );
+            let ports = serial_ports_for(&device, &serial).await?;
+
+            debug!(
+                serial = %serial,
+                asic = %ports.asic,
+                telemetry = %ports.telemetry,
+                "Opening Compac A2 channels"
+            );
+
+            let reset_line = CompacA2ResetLine::tty(&serial);
+
+            let data_stream = SerialStream::new(&ports.asic, 115_200)
+                .with_context(|| format!("opening ASIC port {}", ports.asic))?;
+            let (data_reader, data_writer, _data_control) = data_stream.split();
+
+            let mcu = Mcu::open(&ports.telemetry).context("opening the board MCU channel")?;
+
+            (
+                reset_line,
+                FramedRead::new(
+                    Box::new(data_reader) as Box<dyn AsyncRead + Unpin + Send>,
+                    codec(),
+                ),
+                FramedWrite::new(
+                    Box::new(data_writer) as Box<dyn AsyncWrite + Unpin + Send>,
+                    codec(),
+                ),
+                mcu,
+            )
+        }
+    };
 
     // Hold the chips in reset until the hash thread brings the chain
     // up, so the chip state is known from the moment we attach.
-    let mut reset_line = CompacA2ResetLine {
-        serial: serial.clone(),
-        bridged: bridged_ports(&serial).is_some(),
-    };
     reset_line
         .assert()
         .await
         .context("holding Compac A2 chips in reset")?;
 
-    let data_stream = SerialStream::new(&ports.asic, 115_200)
-        .with_context(|| format!("opening ASIC port {}", ports.asic))?;
-    let (data_reader, data_writer, _data_control) = data_stream.split();
-    let chip_responses =
-        FramedRead::new(data_reader, bm13xx::FrameCodec::new(ChipModel::BM1370));
-    let chip_commands = FramedWrite::new(
-        data_writer,
-        bm13xx::FrameCodec::new(ChipModel::BM1370),
-    );
-
     // One handle to the MCU, shared by the regulator and the
     // telemetry poller.
-    let mcu = Arc::new(Mutex::new(
-        Mcu::open(&ports.telemetry).context("opening the board MCU channel")?,
-    ));
+    let mcu = Arc::new(Mutex::new(mcu));
+
+    // cgminer's byte-exact BM1370 sequence, not the generic BM13xx
+    // bring-up: the sticks on this rig accept the former.
+    let frequency_mhz = tuned_chip_config().default_freq.mhz();
+    let ticket = super::gekko_cgminer::ticket_mask(0.0, COMPAC_A2_CORES);
+    let bring_up: Vec<BringUpStep> = super::gekko_cgminer::bring_up_steps(1, frequency_mhz, ticket)
+        .into_iter()
+        .map(|step| BringUpStep {
+            frame: step.frame,
+            delay: Duration::from_millis(step.delay_ms),
+        })
+        .collect();
 
     let peripherals = BoardPeripherals {
         reset_line: Box::new(reset_line),
         voltage_regulator: Box::new(CompacA2Regulator::new(mcu.clone())),
+        bring_up: Some(bring_up),
     };
 
     let (thread_shutdown_tx, thread_shutdown_rx) = watch::channel(());
@@ -965,7 +1038,8 @@ mod tests {
         assert!((t.iin_ma as i32 - 1480).abs() < 30, "iin {}", t.iin_ma);
         assert!((t.vout_mv as i32 - 277).abs() < 5, "vout {}", t.vout_mv);
         assert_eq!(t.fan_rpm, 4800);
-        assert!((t.die_temp_c - 31.0).abs() < 0.5, "die temp {}", t.die_temp_c);
+        // 0x76 of 0..218 counts across the diode's -50..125 C span.
+        assert!((t.die_temp_c - 44.7).abs() < 0.5, "die temp {}", t.die_temp_c);
     }
 
     #[test]

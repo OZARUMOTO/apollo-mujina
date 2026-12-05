@@ -4,6 +4,8 @@
 //! The thread operates them; the board decides what hardware sits
 //! behind each one.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use async_trait::async_trait;
 
@@ -35,4 +37,21 @@ pub struct BoardPeripherals {
 
     /// Voltage regulator control
     pub voltage_regulator: Box<dyn VoltageRegulator>,
+
+    /// A byte-exact bring-up sequence to run instead of the thread's
+    /// generic chain configuration.
+    ///
+    /// Boards whose vendor driver has a sequence known to work on the
+    /// hardware supply it here. `None` runs the generic path.
+    pub bring_up: Option<Vec<BringUpStep>>,
+}
+
+/// One frame of a board bring-up sequence, sent verbatim.
+///
+/// The frame already carries its preamble and checksum, and `delay` is
+/// how long the vendor sequence waits after sending it.
+#[derive(Debug, Clone)]
+pub struct BringUpStep {
+    pub frame: Vec<u8>,
+    pub delay: Duration,
 }
