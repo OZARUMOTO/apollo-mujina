@@ -128,6 +128,11 @@ def parse_boards(boards) -> list[dict]:
                     return item[key]
             return None
 
+        # One ASIC thread per stick, so the first thread's counters are the
+        # stick's own hashrate and best share.
+        threads = board.get("threads") or []
+        thread = threads[0] if threads else {}
+
         powers = board.get("powers") or []
         input_power = next((p for p in powers if p.get("name") == "input"), None) or {}
         core_power = next((p for p in powers if p.get("name") == "core"), None) or {}
@@ -138,6 +143,8 @@ def parse_boards(boards) -> list[dict]:
                 "serial": board.get("serial"),
                 "temp_c": first("temperatures", "temperature_c"),
                 "fan_rpm": first("fans", "rpm"),
+                "hashrate": thread.get("hashrate"),
+                "best_share": thread.get("best_share"),
                 "power_w": input_power.get("power_w"),
                 "current_a": input_power.get("current_a"),
                 "voltage_v": input_power.get("voltage_v"),
@@ -300,10 +307,11 @@ PAGE = """<!DOCTYPE html>
 </table>
 
 <table>
-  <thead><tr><th>Stick</th><th class="num">Die °C</th><th class="num">Fan rpm</th>
+  <thead><tr><th>Stick</th><th class="num">Hashrate</th><th class="num">Best</th>
+             <th class="num">Die °C</th><th class="num">Fan rpm</th>
              <th class="num">Input W</th><th class="num">Amps</th><th class="num">Volts</th>
              <th class="num">Core mV</th><th class="num">Status</th></tr></thead>
-  <tbody id="boards"><tr><td colspan="8" class="tag">loading…</td></tr></tbody>
+  <tbody id="boards"><tr><td colspan="10" class="tag">loading…</td></tr></tbody>
 </table>
 <div class="foot" id="stick-totals"></div>
 
@@ -406,6 +414,8 @@ async function refresh() {
       const [label, cls] = stickStatus(b);
       return `
       <tr><td>${b.serial || b.name}</td>
+      <td class="num">${b.hashrate ? fmtHash(b.hashrate) : "–"}</td>
+      <td class="num">${fmtDiff(b.best_share)}</td>
       <td class="num ${tempClass(b.temp_c)}">${b.temp_c == null ? "–" : b.temp_c.toFixed(1)}</td>
       <td class="num">${fmt(b.fan_rpm)}</td>
       <td class="num">${b.power_w == null ? "–" : b.power_w.toFixed(1)}</td>
@@ -413,7 +423,7 @@ async function refresh() {
       <td class="num">${b.voltage_v == null ? "–" : b.voltage_v.toFixed(2)}</td>
       <td class="num ${coreClass(b.core_mv)}">${b.core_mv == null ? "–" : b.core_mv}</td>
       <td class="num ${cls}">${label}</td></tr>`;
-    }).join("") || '<tr><td colspan="8" class="tag">miner API unavailable</td></tr>';
+    }).join("") || '<tr><td colspan="10" class="tag">miner API unavailable</td></tr>';
 
     const watts = d.boards.reduce((a, b) => a + (b.power_w || 0), 0);
     const amps = d.boards.reduce((a, b) => a + (b.current_a || 0), 0);

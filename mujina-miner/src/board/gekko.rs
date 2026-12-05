@@ -494,11 +494,39 @@ struct CompacA2Regulator {
     enabled: bool,
 }
 
+/// Core voltage set point: `MUJINA_GEKKO_CORE_MV` if given, else the
+/// GekkoScience default.
+///
+/// GekkoScience ships the sticks at 270 mV and cgminer overclocks by
+/// raising the rail along with the clock. This miner pins the rail instead,
+/// so past the stock frequency the converter cannot hold its set point and
+/// the stick reports a sagging core. The override exists so a voltage sweep
+/// can be run against a known-good value instead of guessing one here.
+fn core_setpoint_mv() -> u16 {
+    let Ok(raw) = std::env::var("MUJINA_GEKKO_CORE_MV") else {
+        return DEFAULT_CORE_MV;
+    };
+    match raw.trim().parse::<u16>() {
+        Ok(mv) => {
+            let mv = mv.clamp(250, 400);
+            info!(core_mv = mv, "Compac A2 core voltage override");
+            mv
+        }
+        Err(_) => {
+            warn!(
+                raw,
+                "ignoring unparsable MUJINA_GEKKO_CORE_MV (expected millivolts)"
+            );
+            DEFAULT_CORE_MV
+        }
+    }
+}
+
 impl CompacA2Regulator {
     fn new(mcu: Arc<Mutex<Mcu>>) -> Self {
         Self {
             mcu,
-            setpoint_mv: DEFAULT_CORE_MV,
+            setpoint_mv: core_setpoint_mv(),
             enabled: false,
         }
     }
@@ -667,6 +695,7 @@ async fn monitor_mcu(
     board_name: String,
     serial: Option<String>,
     telemetry_tx: watch::Sender<BoardTelemetry>,
+    counters: Arc<crate::types::ShareCounters>,
     cancel: CancellationToken,
 ) {
     let mut tick = time::interval(Duration::from_secs(5));
@@ -721,7 +750,14 @@ async fn monitor_mcu(
                             power_w: None,
                         },
                     ],
-                    threads: Vec::new(),
+                    // One ASIC thread per stick, so per-stick hashrate and
+                    // best share come straight from its counters.
+                    threads: vec![crate::api_client::types::ThreadTelemetry {
+                        name: "asic".into(),
+                        hashrate: u64::from(counters.hashrate()),
+                        best_share: counters.best_share(),
+                        is_active: true,
+                    }],
                 });
 
                 const LOG_INTERVAL: Duration = Duration::from_secs(30);
@@ -822,6 +858,9 @@ async fn create_from_usb(device: UsbDeviceInfo) -> Result<BackplaneConnector> {
     let (thread_shutdown_tx, thread_shutdown_rx) = watch::channel(());
     let thread_name = format!("Compac A2 ({serial})");
 
+    // Shared with the ASIC thread so the telemetry poller can report this
+    // stick's hashrate and best share alongside its rails.
+    let counters = crate::types::ShareCounters::new();
     let thread = BM13xxThread::new(
         thread_name,
         tuned_chip_config(),
@@ -830,6 +869,7 @@ async fn create_from_usb(device: UsbDeviceInfo) -> Result<BackplaneConnector> {
         chip_commands,
         peripherals,
         thread_shutdown_rx,
+        Some(counters.clone()),
     );
     let threads: Vec<Box<dyn HashThread>> = vec![Box::new(thread)];
 
@@ -854,6 +894,7 @@ async fn create_from_usb(device: UsbDeviceInfo) -> Result<BackplaneConnector> {
         board_name,
         Some(serial.clone()),
         telemetry_tx,
+        counters,
         cancel.clone(),
     ));
 

@@ -72,6 +72,16 @@ const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 /// intervals.
 const MAX_JOB_GAP: Duration = Duration::from_secs(2 * 60);
 
+/// How long after subscribing to wait for the first job.
+///
+/// The job-gap limit also covers this, but it is tuned for silence during
+/// steady-state mining. A pool that accepts the subscription and then
+/// never sends work is a different failure: no hash thread gets a task, so
+/// nothing is hashed or submitted, and the pool sees the rig as idle. A
+/// healthy pool sends work within a second of subscribing, so recycle much
+/// sooner and say why.
+const FIRST_JOB_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// Exponential backoff for reconnection timing.
 ///
 /// Starts at `initial` and doubles after each call to `next_delay()`,
@@ -620,6 +630,8 @@ impl StratumV1Source {
         // Main event loop
 
         let mut gap_start = Instant::now();
+        // Cleared by the first job; until then the shorter deadline applies.
+        let mut awaiting_first_job = true;
 
         loop {
             // Copied out so the cooldown branch captures the value, not `self`.
@@ -630,6 +642,7 @@ impl StratumV1Source {
                         Some(event) => {
                             if matches!(event, ClientEvent::NewJob(_)) {
                                 gap_start = Instant::now();
+                                awaiting_first_job = false;
                             }
                             if let Err(e) = self.handle_client_event(event).await {
                                 warn!(error = %e, "Error handling client event");
@@ -681,6 +694,15 @@ impl StratumV1Source {
                     }
                 }, if cooldown_until.is_some() => {
                     self.flush_suggest(&client_command_tx).await;
+                }
+
+                _ = time::sleep_until(gap_start + FIRST_JOB_TIMEOUT), if awaiting_first_job => {
+                    warn!(
+                        secs = FIRST_JOB_TIMEOUT.as_secs(),
+                        "Pool accepted the subscription but sent no work; recycling the connection"
+                    );
+                    client_handle.abort();
+                    break;
                 }
 
                 _ = time::sleep_until(gap_start + MAX_JOB_GAP) => {
@@ -1719,8 +1741,17 @@ mod tests {
             json!([1024]),
         ));
 
-        // Once MAX_JOB_GAP passes, the source kills the connection and
-        // clears jobs.
+        // A pool that never sends its first job leaves every hash thread
+        // idle, so it is recycled on the short first-job deadline rather
+        // than the steady-state gap limit.
+        time::advance(FIRST_JOB_TIMEOUT - Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            event_rx.try_recv().is_err(),
+            "recycled before the first-job deadline",
+        );
+
+        time::advance(Duration::from_secs(10)).await;
         let event = event_rx.recv().await.unwrap();
         assert!(
             matches!(event, SourceEvent::ClearJobs),
@@ -1763,9 +1794,8 @@ mod tests {
 
         do_handshake(&mut handle1).await;
 
-        // A job three quarters of the way to the deadline restarts
-        // the gap clock.
-        time::advance(MAX_JOB_GAP * 3 / 4).await;
+        // A job inside the first-job window restarts the gap clock.
+        time::advance(FIRST_JOB_TIMEOUT / 2).await;
         handle1.send(job_notification("job-1"));
         let event = event_rx.recv().await.unwrap();
         assert!(

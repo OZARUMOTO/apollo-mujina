@@ -76,6 +76,9 @@ pub struct ThreadTelemetry {
     pub name: String,
     /// Hashrate in hashes per second.
     pub hashrate: u64,
+    /// Hardest share found by this thread, as a difficulty.
+    #[serde(default)]
+    pub best_share: f64,
     pub is_active: bool,
 }
 

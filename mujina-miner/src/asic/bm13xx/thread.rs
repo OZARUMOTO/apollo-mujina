@@ -38,7 +38,7 @@ use crate::{
         HashTask, HashThread, HashThreadCapabilities, HashThreadEvent, HashThreadStatus, Share,
     },
     tracing::prelude::*,
-    types::{Difficulty, Frequency, ShareRate},
+    types::{Difficulty, Frequency, ShareCounters, ShareRate},
 };
 
 /// BM13xx HashThread implementation.
@@ -78,6 +78,8 @@ impl BM13xxThread {
     /// * `peripherals` - Hardware interfaces from board (reset line, regulator, etc.)
     /// * `shutdown_rx` - Shutdown signal from the board; a send or a
     ///   dropped sender requests shutdown
+    /// * `counters` - Optional per-board share counters, so the board can
+    ///   publish this thread's hashrate and best share
     pub fn new<R, W>(
         name: String,
         config: ChipConfig,
@@ -86,6 +88,7 @@ impl BM13xxThread {
         chip_commands: W,
         peripherals: BoardPeripherals,
         shutdown_rx: watch::Receiver<()>,
+        counters: Option<Arc<ShareCounters>>,
     ) -> Self
     where
         R: Stream<Item = Result<Response, std::io::Error>> + Unpin + Send + 'static,
@@ -106,6 +109,7 @@ impl BM13xxThread {
             chip_commands,
             peripherals,
             reader,
+            counters,
         );
         tokio::spawn(actor.run(command_rx, shutdown_rx, channels));
 
@@ -254,6 +258,9 @@ struct Actor<W> {
 
     /// Tasks sent to the chip, by chip job id.
     chip_jobs: ChipJobTracker,
+
+    /// Per-board counters this thread feeds, if the board keeps any.
+    counters: Option<Arc<ShareCounters>>,
 }
 
 impl<W> Actor<W>
@@ -269,6 +276,7 @@ where
         chip_commands: W,
         peripherals: BoardPeripherals,
         reader: Reader,
+        counters: Option<Arc<ShareCounters>>,
     ) -> Self {
         // ASIC ticket mask difficulty: ~1 nonce/sec at nameplate rate
         let asic_difficulty = Log2Difficulty::from_difficulty(
@@ -287,6 +295,7 @@ where
             chain_initialized: false,
             current_task: None,
             chip_jobs: ChipJobTracker::new(),
+            counters,
         }
     }
 
@@ -874,6 +883,15 @@ where
                             expected_work,
                         };
 
+                        // Feed the board's per-stick counters: the board
+                        // publishes hashrate and best share from these.
+                        if let Some(counters) = &self.counters {
+                            counters.record(
+                                expected_work,
+                                Difficulty::from_target(task.share_target).as_f64(),
+                            );
+                        }
+
                         // Send via task's dedicated channel
                         if task.share_tx.send(share).await.is_err() {
                             // Channel closed = task replaced, share is stale
@@ -1307,6 +1325,7 @@ mod tests {
             chip_commands,
             peripherals,
             shutdown_rx,
+            None,
         );
 
         (thread, shutdown_tx, flags)

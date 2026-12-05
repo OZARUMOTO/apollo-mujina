@@ -177,6 +177,7 @@ async fn create_from_usb(device: UsbDeviceInfo, firmware: Firmware) -> Result<Ba
         data_writer,
         peripherals,
         thread_shutdown_rx,
+        None,
     );
     let threads: Vec<Box<dyn HashThread>> = vec![Box::new(thread)];
 
