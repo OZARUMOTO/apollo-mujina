@@ -211,6 +211,38 @@ async fn serial_ports_for(device: &UsbDeviceInfo, serial: &str) -> Result<Compac
 
     #[cfg(target_os = "macos")]
     {
+        let asic = format!("/dev/cu.usbserial-{stem}0");
+        let telemetry = format!("/dev/cu.usbserial-{stem}1");
+
+        // Find the channels by name first. The CP2105's two UARTs are
+        // interfaces 0 and 1, and the call-out name carries that number,
+        // while the ports reported for a location id come back in
+        // enumeration order, which is not guaranteed. Taking them
+        // positionally after a replug hands some sticks the other stick's
+        // roles: the chain then reports no chips and the MCU stops
+        // answering telemetry, as if both were broken.
+        //
+        // The USB attach event also arrives before macOS publishes the
+        // CP2105 ttys, so a stick that re-enumerated (for example after its
+        // hub was power cycled) is on the bus while its nodes are still
+        // missing. Waiting here is what lets the board come back on its own
+        // instead of being dropped until the next manual restart.
+        for attempt in 1..=PORT_APPEAR_ATTEMPTS {
+            let ready = std::path::Path::new(&asic).exists()
+                && std::path::Path::new(&telemetry).exists();
+            if ready {
+                if attempt > 1 {
+                    debug!(serial = %serial, attempt, "CP2105 channels appeared");
+                }
+                return Ok(CompacA2Ports { asic, telemetry });
+            }
+            if attempt < PORT_APPEAR_ATTEMPTS {
+                time::sleep(Duration::from_millis(PORT_APPEAR_DELAY_MS)).await;
+            }
+        }
+
+        // Fall back to the location id in case the driver named the
+        // channels something else.
         match device.get_serial_ports(2).await {
             Ok(mut ports) if ports.len() >= 2 => {
                 let telemetry = ports.remove(1);
@@ -226,28 +258,6 @@ async fn serial_ports_for(device: &UsbDeviceInfo, serial: &str) -> Result<Compac
             }
             Err(e) => {
                 debug!(serial = %serial, error = %e, "port lookup by location id failed");
-            }
-        }
-
-        let asic = format!("/dev/cu.usbserial-{stem}0");
-        let telemetry = format!("/dev/cu.usbserial-{stem}1");
-
-        // The USB attach event arrives before macOS publishes the CP2105
-        // ttys, so a stick that re-enumerated (for example after its hub
-        // was power cycled) is on the bus while its nodes are still
-        // missing. Waiting here is what lets the board come back on its
-        // own instead of being dropped until the next manual restart.
-        for attempt in 1..=PORT_APPEAR_ATTEMPTS {
-            let ready = std::path::Path::new(&asic).exists()
-                && std::path::Path::new(&telemetry).exists();
-            if ready {
-                if attempt > 1 {
-                    debug!(serial = %serial, attempt, "CP2105 channels appeared");
-                }
-                return Ok(CompacA2Ports { asic, telemetry });
-            }
-            if attempt < PORT_APPEAR_ATTEMPTS {
-                time::sleep(Duration::from_millis(PORT_APPEAR_DELAY_MS)).await;
             }
         }
 
