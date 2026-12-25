@@ -3,7 +3,11 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use axum::{Router, response::Redirect, routing};
+use axum::{
+    Router,
+    response::{Html, Redirect},
+    routing,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -46,6 +50,19 @@ impl SharedState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .boards();
+        // Boards that report per-ASIC hashrate (Apollo Gen 1) measure their
+        // real hashing speed directly from chip counters. Prefer that sum
+        // over the scheduler's share-based estimate, which falls when the
+        // pool raises difficulty and shares become rare.
+        let chip_total: u64 = telemetry
+            .boards
+            .iter()
+            .flat_map(|b| b.chips.iter())
+            .map(|c| c.hashrate)
+            .fold(0u64, u64::saturating_add);
+        if chip_total > 0 {
+            telemetry.hashrate = chip_total;
+        }
         telemetry
     }
 }
@@ -105,6 +122,11 @@ pub async fn serve(
     Ok(())
 }
 
+/// OZ-OS live dashboard (per-ASIC view).
+async fn oz_os_page() -> Html<&'static str> {
+    Html(include_str!("oz_os.html"))
+}
+
 /// Build the application router with all API routes.
 pub(crate) fn build_router(
     miner_telemetry_rx: watch::Receiver<MinerTelemetry>,
@@ -123,7 +145,8 @@ pub(crate) fn build_router(
         .split_for_parts();
 
     router
-        .route("/", routing::get(Redirect::permanent("/swagger-ui")))
+        .route("/", routing::get(Redirect::permanent("/oz-os")))
+        .route("/oz-os", routing::get(oz_os_page))
         .route("/api", routing::get(Redirect::permanent("/swagger-ui")))
         .merge(SwaggerUi::new("/swagger-ui").url("/api/v0/openapi.json", api))
         .layer(
@@ -228,6 +251,29 @@ mod tests {
         assert_eq!(state.boards[0].name, "test-board");
         assert_eq!(state.sources.len(), 1);
         assert_eq!(state.sources[0].name, "pool");
+    }
+
+    #[tokio::test]
+    async fn miner_hashrate_prefers_chip_sum() {
+        use crate::api_client::types::ChipTelemetry;
+        let miner_state = MinerTelemetry {
+            hashrate: 1_000,
+            ..Default::default()
+        };
+        let board = BoardTelemetry {
+            name: "apollo".into(),
+            chips: vec![
+                ChipTelemetry { chain: 0, index: 0, hashrate: 4_000, ..Default::default() },
+                ChipTelemetry { chain: 0, index: 1, hashrate: 6_000, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let fixtures = build_test_router(miner_state, vec![board]);
+        let (status, body) = get(fixtures.router.clone(), "/api/v0/miner").await;
+        assert_eq!(status, 200);
+        let state: MinerTelemetry = serde_json::from_str(&body).unwrap();
+        // Chips report 4000 + 6000; the chip sum replaces the share estimate.
+        assert_eq!(state.hashrate, 10_000);
     }
 
     #[tokio::test]
@@ -354,6 +400,15 @@ mod tests {
 
         let source: SourceTelemetry = serde_json::from_str(&body).unwrap();
         assert_eq!(source.difficulty, Some(2048.5));
+    }
+
+    #[tokio::test]
+    async fn oz_os_page_served() {
+        let fixtures = build_test_router(MinerTelemetry::default(), vec![]);
+        let (status, body) = get(fixtures.router.clone(), "/oz-os").await;
+        assert_eq!(status, 200);
+        assert!(body.contains("OZ-OS"));
+        assert!(body.contains("/api/v0/miner"));
     }
 
     #[tokio::test]

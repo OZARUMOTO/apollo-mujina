@@ -774,6 +774,7 @@ async fn monitor_mcu(
                         best_share: counters.best_share(),
                         is_active: true,
                     }],
+                    chips: Vec::new(),
                 });
 
                 const LOG_INTERVAL: Duration = Duration::from_secs(30);

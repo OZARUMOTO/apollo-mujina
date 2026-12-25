@@ -147,9 +147,10 @@ fn apply_serial_config<Fd: rustix::fd::AsFd>(
     // Raw mode for binary communication
     termios.make_raw();
 
-    // Set baud rate
+    // Set baud rate. Use the output speed only, as the stock miner does:
+    // set_speed also fills the CIBAUD input-speed bits in c_cflag.
     termios
-        .set_speed(config.baud_rate)
+        .set_output_speed(config.baud_rate)
         .map_err(|e| SerialError::ConfigError(format!("Failed to set baud rate: {}", e)))?;
 
     // Configure data bits
@@ -194,7 +195,16 @@ fn apply_serial_config<Fd: rustix::fd::AsFd>(
         }
     }
 
-    // Apply configuration
+    // Apply configuration. The kernel only sends CDC SET_LINE_CODING to the
+    // USB device when a hardware setting changes, and a tty keeps its speed
+    // across closes. Switch to another speed first so the target speed always
+    // produces a SET_LINE_CODING request.
+    if config.baud_rate != 9600 {
+        let mut alt = termios.clone();
+        alt.set_output_speed(9600)
+            .map_err(|e| SerialError::ConfigError(format!("Failed to set temp speed: {}", e)))?;
+        let _ = tcsetattr(fd, rustix::termios::OptionalActions::Now, &alt);
+    }
     tcsetattr(fd, rustix::termios::OptionalActions::Now, &termios)
         .map_err(|e| SerialError::ConfigError(format!("Failed to apply termios: {}", e)))?;
 

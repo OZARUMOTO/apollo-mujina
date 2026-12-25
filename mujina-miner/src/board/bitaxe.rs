@@ -427,6 +427,7 @@ impl BitaxeMonitor {
                 },
             ],
             threads: Vec::new(), // TODO: populate from hash thread telemetry
+            chips: Vec::new(),
         });
 
         // Periodic log

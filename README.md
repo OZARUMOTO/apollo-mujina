@@ -25,6 +25,9 @@ starting point:
 - **[Bitaxe Gamma](mujina-miner/src/board/bitaxe_gamma.md)** (single
   BM1370 ASIC): an open-source single-chip miner. Good for developers
   and advanced users who want to run Mujina on real hardware today.
+- **FutureBit Apollo BTC Gen 1** (44 ASICs behind an STM32 controller):
+  board driver, per-chip telemetry, and the OZ-OS live dashboard. See
+  [Apollo Gen 1](docs/apollo-gen1.md).
 - **CPU backend**: software SHA-256 hashing, no hardware required.
   Useful for exercising Mujina itself, testing pool and other server
   software against a working miner client, and teaching the full mining

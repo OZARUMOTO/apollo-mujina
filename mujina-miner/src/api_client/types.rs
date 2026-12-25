@@ -38,6 +38,43 @@ pub struct BoardTelemetry {
     pub temperatures: Vec<TemperatureSensor>,
     pub powers: Vec<PowerMeasurement>,
     pub threads: Vec<ThreadTelemetry>,
+    /// Per-ASIC telemetry, for boards that report chip-level counters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chips: Vec<ChipTelemetry>,
+}
+
+/// Per-ASIC telemetry snapshot.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, ToSchema)]
+pub struct ChipTelemetry {
+    /// Chain (SPI group) number.
+    pub chain: u8,
+    /// Chip index inside the chain.
+    pub index: u8,
+    /// Chip oscillator setting.
+    pub osc: u8,
+    pub reads: u16,
+    /// Solutions found (cumulative).
+    pub sol: u32,
+    /// Errors / rejected work (cumulative).
+    pub err: u32,
+    pub jobs: u32,
+    /// Job start hash mask.
+    #[serde(default)]
+    pub js: u32,
+    pub jt: u16,
+    /// Chip restart count.
+    pub rst: u16,
+    #[serde(default)]
+    pub se: u16,
+    #[serde(default)]
+    pub jse: u16,
+    pub rej: u32,
+    pub pr: u32,
+    pub ok: u32,
+    pub hwe: u32,
+    /// Estimated chip hashrate in hashes per second.
+    #[serde(default)]
+    pub hashrate: u64,
 }
 
 /// Fan status.
