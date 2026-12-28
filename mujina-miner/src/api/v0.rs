@@ -18,6 +18,7 @@ use super::server::SharedState;
 use crate::api_client::types::{
     BoardTelemetry, MinerPatchRequest, MinerTelemetry, SourceTelemetry,
 };
+use crate::settings::Settings;
 
 /// Build the v0 API routes with OpenAPI metadata.
 pub fn routes() -> OpenApiRouter<SharedState> {
@@ -28,6 +29,7 @@ pub fn routes() -> OpenApiRouter<SharedState> {
         .routes(routes!(get_board))
         .routes(routes!(get_sources))
         .routes(routes!(get_source))
+        .routes(routes!(get_settings, put_settings))
 }
 
 /// Health check endpoint.
@@ -178,4 +180,40 @@ async fn get_source(
         .cloned()
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
+}
+
+/// Return the current runtime settings (pool and board tuning).
+#[utoipa::path(
+    get,
+    path = "/settings",
+    tag = "settings",
+    responses(
+        (status = OK, description = "Current settings", body = Settings),
+    ),
+)]
+async fn get_settings(State(state): State<SharedState>) -> Json<Settings> {
+    Json(state.settings.get())
+}
+
+/// Replace the runtime settings. The pool section makes the miner reconnect
+/// to the new pool; board tuning applies on the next board frame.
+#[utoipa::path(
+    put,
+    path = "/settings",
+    tag = "settings",
+    request_body = Settings,
+    responses(
+        (status = OK, description = "Saved settings", body = Settings),
+        (status = BAD_REQUEST, description = "Invalid settings", body = String),
+    ),
+)]
+async fn put_settings(
+    State(state): State<SharedState>,
+    Json(req): Json<Settings>,
+) -> Result<Json<Settings>, (StatusCode, String)> {
+    state
+        .settings
+        .update(req)
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }

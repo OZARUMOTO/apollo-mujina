@@ -3,7 +3,7 @@
 //! This module handles the core daemon functionality including initialization,
 //! task management, signal handling, and graceful shutdown.
 
-use std::env;
+use std::sync::Arc;
 
 use tokio::signal::unix::{self, SignalKind};
 use tokio::sync::{mpsc, watch};
@@ -22,6 +22,8 @@ use crate::{
         stratum_v1::StratumV1Source,
     },
     scheduler::{self, SourceRegistration, ThreadRegistration},
+    settings::{PoolSettings, Settings, SettingsStore},
+    types::HashRate,
     stratum_v1::{PoolConfig as StratumPoolConfig, TcpConnector},
     transport::{CpuDeviceInfo, Device, TransportEvent, UsbTransport, cpu as cpu_transport},
 };
@@ -97,106 +99,56 @@ impl Daemon {
         let backplane = Backplane::new(transport_rxs, thread_tx, board_reg_tx);
         self.tracker.spawn(backplane.run(self.shutdown.clone()));
 
-        // Create job source (Stratum v1 or Dummy)
-        // Controlled by environment variables:
-        // - MUJINA_POOL_URL: Pool address (e.g., stratum+tcp://localhost:3333)
-        // - MUJINA_POOL_USER: Worker username (optional, defaults to "mujina-testing")
-        // - MUJINA_POOL_PASS: Worker password (optional, defaults to "x")
+        // Runtime settings: loaded from the settings file, or from the
+        // environment on first start. The API can change them at runtime.
+        let (settings_store, settings_warning) =
+            SettingsStore::load(crate::settings::default_path());
+        if let Some(warning) = settings_warning {
+            warn!("{warning}");
+        }
+        let settings_store = Arc::new(settings_store);
+        crate::settings::install(settings_store.clone());
+        let pool_settings = settings_store.get().pool;
+        info!(
+            pool = %pool_settings.url,
+            user = %pool_settings.user,
+            osc = settings_store.get().apollo.osc,
+            ocp = settings_store.get().apollo.ocp,
+            "Loaded settings"
+        );
+
+        // Miner state channel: scheduler publishes snapshots, API serves them.
+        let (miner_telemetry_tx, miner_telemetry_rx) = watch::channel(MinerTelemetry::default());
+
+        // Command channel: API sends commands, scheduler processes them.
+        let (scheduler_cmd_tx, scheduler_cmd_rx) = mpsc::channel::<SchedulerCommand>(16);
+
+        // Create job source (Stratum v1 or Dummy).
         let (source_event_tx, source_event_rx) = mpsc::channel::<SourceEvent>(100);
-        let (source_cmd_tx, source_cmd_rx) = mpsc::channel(10);
+        let (source_cmd_tx, source_cmd_rx) = mpsc::channel::<SourceCommand>(10);
 
-        if let Ok(pool_url) = env::var("MUJINA_POOL_URL") {
-            // Use Stratum v1 source
-            let pool_user =
-                env::var("MUJINA_POOL_USER").unwrap_or_else(|_| "mujina-testing".to_string());
-            let pool_pass = env::var("MUJINA_POOL_PASS").unwrap_or_else(|_| "x".to_string());
+        if !pool_settings.url.is_empty() {
+            let name = PoolSettings::source_name(&pool_settings.url);
+            source_reg_tx
+                .send(SourceRegistration {
+                    name,
+                    url: Some(pool_settings.url.clone()),
+                    event_rx: source_event_rx,
+                    command_tx: source_cmd_tx.clone(),
+                })
+                .await?;
 
-            let stratum_config = StratumPoolConfig {
-                url: pool_url.clone(),
-                username: pool_user,
-                password: pool_pass,
-                user_agent: "mujina-miner/0.1.0-alpha".to_string(),
-            };
-
-            // Optionally wrap with ForcedRateSource for testing
-            if let Some(forced_rate_config) = ForcedRateConfig::from_env() {
-                info!(
-                    rate = %forced_rate_config.target_rate,
-                    "Forced share rate wrapper enabled"
-                );
-
-                // Create inner channels (stratum <-> wrapper)
-                let (inner_event_tx, inner_event_rx) = mpsc::channel::<SourceEvent>(100);
-                let (inner_cmd_tx, inner_cmd_rx) = mpsc::channel::<SourceCommand>(10);
-
-                let stratum_source = StratumV1Source::new(
-                    stratum_config,
-                    inner_cmd_rx,
-                    inner_event_tx,
-                    self.shutdown.clone(),
-                    Box::new(TcpConnector::new(pool_url.clone())),
-                );
-                let stratum_name = stratum_source.name();
-
-                // Spawn stratum source
-                self.tracker.spawn(async move {
-                    if let Err(e) = stratum_source.run().await {
-                        error!("Stratum v1 source error: {}", e);
-                    }
-                });
-
-                // Create and spawn wrapper (uses outer channels from above)
-                let forced_rate = ForcedRateSource::new(
-                    forced_rate_config,
-                    inner_event_rx,
-                    source_event_tx,
-                    inner_cmd_tx,
-                    source_cmd_rx,
-                    self.shutdown.clone(),
-                );
-
-                source_reg_tx
-                    .send(SourceRegistration {
-                        name: format!("{} (forced-rate)", stratum_name),
-                        url: Some(pool_url.clone()),
-                        event_rx: source_event_rx,
-                        command_tx: source_cmd_tx,
-                    })
-                    .await?;
-
-                self.tracker.spawn(async move {
-                    if let Err(e) = forced_rate.run().await {
-                        error!("Forced rate wrapper error: {}", e);
-                    }
-                });
-            } else {
-                // Direct stratum source (no wrapper)
-                let stratum_source = StratumV1Source::new(
-                    stratum_config,
-                    source_cmd_rx,
-                    source_event_tx,
-                    self.shutdown.clone(),
-                    Box::new(TcpConnector::new(pool_url.clone())),
-                );
-
-                source_reg_tx
-                    .send(SourceRegistration {
-                        name: stratum_source.name(),
-                        url: Some(pool_url),
-                        event_rx: source_event_rx,
-                        command_tx: source_cmd_tx,
-                    })
-                    .await?;
-
-                self.tracker.spawn(async move {
-                    if let Err(e) = stratum_source.run().await {
-                        error!("Stratum v1 source error: {}", e);
-                    }
-                });
-            }
+            self.tracker.spawn(run_pool_supervisor(
+                settings_store.subscribe(),
+                source_event_tx,
+                source_cmd_rx,
+                scheduler_cmd_tx.clone(),
+                self.shutdown.clone(),
+                pool_settings,
+            ));
         } else {
             // Use DummySource
-            info!("Using dummy job source (set MUJINA_POOL_URL to use Stratum v1)");
+            info!("Using dummy job source (set the pool URL in OZ-OS settings to use Stratum v1)");
 
             let dummy_source = DummySource::new(
                 source_cmd_rx,
@@ -221,12 +173,6 @@ impl Daemon {
             });
         }
 
-        // Miner state channel: scheduler publishes snapshots, API serves them.
-        let (miner_telemetry_tx, miner_telemetry_rx) = watch::channel(MinerTelemetry::default());
-
-        // Command channel: API sends commands, scheduler processes them.
-        let (scheduler_cmd_tx, scheduler_cmd_rx) = mpsc::channel::<SchedulerCommand>(16);
-
         // Start the scheduler
         self.tracker.spawn(scheduler::task(
             self.shutdown.clone(),
@@ -243,7 +189,7 @@ impl Daemon {
                 // ASCII 'M' (77) + 'U' (85) = 7785
                 const API_PORT: u16 = 7785;
 
-                let bind_addr = match env::var("MUJINA_API_LISTEN") {
+                let bind_addr = match std::env::var("MUJINA_API_LISTEN") {
                     Ok(addr) if addr.contains(':') => addr,
                     Ok(addr) => format!("{addr}:{API_PORT}"),
                     Err(_) => format!("127.0.0.1:{API_PORT}"),
@@ -255,6 +201,7 @@ impl Daemon {
                     miner_telemetry_rx,
                     board_reg_rx,
                     scheduler_cmd_tx,
+                    settings_store,
                 )
                 .await
                 {
@@ -290,6 +237,197 @@ impl Daemon {
         info!("Exiting.");
 
         Ok(())
+    }
+}
+
+/// Builds the Stratum pool config from the saved pool settings.
+fn stratum_config(pool: &PoolSettings) -> StratumPoolConfig {
+    StratumPoolConfig {
+        url: pool.url.clone(),
+        username: pool.user.clone(),
+        password: pool.pass.clone(),
+        user_agent: "mujina-miner/0.1.0-alpha".to_string(),
+    }
+}
+
+/// Keeps the pool source alive and swaps it when the pool settings change.
+///
+/// The scheduler keeps one source registration with fixed channels. This task
+/// owns the source side of those channels and starts a fresh Stratum source
+/// for each pool configuration. A pool change cancels the old connection,
+/// clears old jobs, updates the source name shown by the API, and connects
+/// to the new pool.
+async fn run_pool_supervisor(
+    mut settings_rx: watch::Receiver<Settings>,
+    outer_event_tx: mpsc::Sender<SourceEvent>,
+    mut outer_cmd_rx: mpsc::Receiver<SourceCommand>,
+    scheduler_cmd_tx: mpsc::Sender<SchedulerCommand>,
+    shutdown: CancellationToken,
+    mut pool: PoolSettings,
+) {
+    // The scheduler sends its hashrate once and then only on changes. The
+    // last value is replayed to every new source so it connects right away
+    // instead of waiting for a hashrate update that may never come.
+    let mut last_hashrate: Option<HashRate> = None;
+
+    loop {
+        let (gen_event_tx, mut gen_event_rx) = mpsc::channel::<SourceEvent>(100);
+        let (gen_cmd_tx, gen_cmd_rx) = mpsc::channel::<SourceCommand>(10);
+        let cancel = CancellationToken::new();
+        let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let config = stratum_config(&pool);
+        let url = pool.url.clone();
+
+        // Optionally wrap with ForcedRateSource for testing.
+        if let Some(forced_rate_config) = ForcedRateConfig::from_env() {
+            info!(
+                rate = %forced_rate_config.target_rate,
+                "Forced share rate wrapper enabled"
+            );
+            let (inner_event_tx, inner_event_rx) = mpsc::channel::<SourceEvent>(100);
+            let (inner_cmd_tx, inner_cmd_rx) = mpsc::channel::<SourceCommand>(10);
+            let stratum_source = StratumV1Source::new(
+                config,
+                inner_cmd_rx,
+                inner_event_tx,
+                cancel.clone(),
+                Box::new(TcpConnector::new(url)),
+            );
+            tasks.push(tokio::spawn(async move {
+                if let Err(e) = stratum_source.run().await {
+                    error!("Stratum v1 source error: {}", e);
+                }
+            }));
+            let wrapper = ForcedRateSource::new(
+                forced_rate_config,
+                inner_event_rx,
+                gen_event_tx,
+                inner_cmd_tx,
+                gen_cmd_rx,
+                cancel.clone(),
+            );
+            tasks.push(tokio::spawn(async move {
+                if let Err(e) = wrapper.run().await {
+                    error!("Forced rate wrapper error: {}", e);
+                }
+            }));
+        } else {
+            let stratum_source = StratumV1Source::new(
+                config,
+                gen_cmd_rx,
+                gen_event_tx,
+                cancel.clone(),
+                Box::new(TcpConnector::new(url)),
+            );
+            tasks.push(tokio::spawn(async move {
+                if let Err(e) = stratum_source.run().await {
+                    error!("Stratum v1 source error: {}", e);
+                }
+            }));
+        }
+
+        if let Some(rate) = last_hashrate {
+            let _ = gen_cmd_tx.send(SourceCommand::UpdateHashRate(rate)).await;
+        }
+
+        let mut next_pool: Option<PoolSettings> = None;
+        let mut source_stopped = false;
+        let mut scheduler_gone = false;
+
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    cancel.cancel();
+                    for task in &tasks {
+                        task.abort();
+                    }
+                    return;
+                }
+                changed = settings_rx.changed() => {
+                    if changed.is_err() {
+                        continue;
+                    }
+                    let new_pool = settings_rx.borrow_and_update().pool.clone();
+                    if new_pool != pool && !new_pool.url.is_empty() {
+                        next_pool = Some(new_pool);
+                        break;
+                    }
+                }
+                event = gen_event_rx.recv() => match event {
+                    Some(event) => {
+                        if outer_event_tx.send(event).await.is_err() {
+                            scheduler_gone = true;
+                            break;
+                        }
+                    }
+                    None => {
+                        source_stopped = true;
+                        break;
+                    }
+                },
+                command = outer_cmd_rx.recv() => match command {
+                    Some(command) => {
+                        if let SourceCommand::UpdateHashRate(rate) = &command {
+                            last_hashrate = Some(*rate);
+                        }
+                        let _ = gen_cmd_tx.send(command).await;
+                    }
+                    None => {
+                        scheduler_gone = true;
+                        break;
+                    }
+                },
+            }
+        }
+
+        cancel.cancel();
+        for task in &tasks {
+            task.abort();
+        }
+        let _ = outer_event_tx.send(SourceEvent::ClearJobs).await;
+        if scheduler_gone {
+            return;
+        }
+
+        if let Some(new_pool) = next_pool {
+            info!(
+                pool = %new_pool.url,
+                user = %new_pool.user,
+                "Pool settings changed; connecting to new pool"
+            );
+            pool = new_pool;
+            let _ = scheduler_cmd_tx
+                .send(SchedulerCommand::SetSourceInfo {
+                    name: PoolSettings::source_name(&pool.url),
+                    url: Some(pool.url.clone()),
+                })
+                .await;
+            continue;
+        }
+
+        if source_stopped {
+            // A fatal pool error (for example bad login) stops the source.
+            // Wait a little, still listen for settings or shutdown, then retry.
+            warn!("Pool source stopped; retrying in 5 seconds");
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                _ = shutdown.cancelled() => return,
+                changed = settings_rx.changed() => {
+                    if changed.is_ok() {
+                        let new_pool = settings_rx.borrow_and_update().pool.clone();
+                        if new_pool != pool && !new_pool.url.is_empty() {
+                            pool = new_pool;
+                            let _ = scheduler_cmd_tx
+                                .send(SchedulerCommand::SetSourceInfo {
+                                    name: PoolSettings::source_name(&pool.url),
+                                    url: Some(pool.url.clone()),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

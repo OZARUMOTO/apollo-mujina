@@ -13,6 +13,10 @@ pub enum SchedulerCommand {
 
     /// Resume job distribution after a pause.
     ResumeMining { reply: oneshot::Sender<Result<()>> },
+
+    /// Update the active source's display name and pool URL after a pool
+    /// settings change. No reply is needed.
+    SetSourceInfo { name: String, url: Option<String> },
 }
 
 /// Commands from the API to board management.

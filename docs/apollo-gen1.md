@@ -155,6 +155,36 @@ osc/jt and restarts/rejects. The fan tile shows the PWM percent and RPM.
 
 Everything is local to the miner; no external assets or CDNs.
 
+### 6. Settings panel (pool and clock)
+
+A **SETTINGS** button in OZ-OS opens a panel backed by
+`GET /api/v0/settings` and `PUT /api/v0/settings`:
+
+- **Pool:** URL, worker (wallet) name and password.
+- **Board tuning:** oscillator (`osc` 30-60), over-current limit (`ocp`
+  1-100), auto-tune clock on/off, and fan PWM (0-100).
+- **Presets:** ECO 30/48, DEFAULT 34/55, BALANCED 40/60, TURBO 50/75.
+
+Settings are saved as JSON (atomic temp-file rename, so a power cut cannot
+corrupt them) to the path in `MUJINA_SETTINGS_FILE`. The service uses
+`/var/lib/mujina/settings.json`. On the first start, before any save, the
+values come from the old environment variables (`MUJINA_POOL_*`,
+`MUJINA_APOLLO_*`).
+
+How changes apply without a restart:
+
+- Clock and fan values are published on a watch channel. The Apollo worker
+  copies them into the MSP `0x0001` config on every frame. Fan PWM and
+  auto-tune apply at once. A static `osc` or `ocp` change closes and reopens
+  the tty: DTR drops, the STM32 reboots, and it takes the new static values
+  from the first config frame. The miner process and pool connection stay
+  up.
+- A pool change tells the pool supervisor to cancel the old Stratum source,
+  clear old jobs, start a fresh connection with the new URL/user/pass, and
+  update the source name shown in the UI. If a pool rejects the login, the
+  source is retried every 5 seconds instead of leaving the miner stuck.
+- Bad values are rejected with HTTP 400 and the old settings stay active.
+
 ## Clock and fan tuning
 
 Stock `start_apollo.sh` presets use `-brd_ocp <ocp> -osc <osc>`:
@@ -243,6 +273,11 @@ masked on the machine, or they will fight for the USB port.
 | `mujina-miner/src/api/oz_os.html` | new: OZ-OS live dashboard |
 | `mujina-miner/src/board/bitaxe.rs`, `gekko.rs` | empty `chips` field |
 | `docs/MSP_0xD166_SPEC.md` | new: wire protocol specification |
+| `mujina-miner/src/settings.rs` | new: runtime settings store, validation, JSON save |
+| `mujina-miner/src/api/v0.rs` | `GET`/`PUT /api/v0/settings` |
+| `mujina-miner/src/daemon.rs` | settings load; pool supervisor for live pool changes |
+| `mujina-miner/src/api/commands.rs`, `src/scheduler.rs` | source info update after a pool change |
+| `mujina-miner/src/api/oz_os.html` | settings panel with pool, clock, fan and presets |
 
 ## What is next
 

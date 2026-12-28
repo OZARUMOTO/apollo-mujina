@@ -167,6 +167,12 @@ impl HashThread for ApolloGen1Thread {
         let (task_tx, task_rx) = watch::channel(None);
         self.task_tx = Some(task_tx);
         self.task_rx = Some(task_rx.clone());
+        // Start from the saved/runtime settings when the daemon installed a
+        // store, so the first frame does not look like a clock change.
+        let mut config = msp::Config::from_env();
+        if let Some(store) = crate::settings::global() {
+            apply_apollo_settings(&mut config, &store.get().apollo);
+        }
         self.worker = Some(tokio::spawn(run_worker(Worker {
             reader: Some(reader),
             writer: Some(writer),
@@ -177,7 +183,8 @@ impl HashThread for ApolloGen1Thread {
             status: self.status.clone(),
             board_name: self.board_name.clone(),
             board_serial: self.board_serial.clone(),
-            config: msp::Config::from_env(),
+            config,
+            settings_rx: crate::settings::global().map(|s| s.subscribe()),
             prev_slots: vec![0u8; msp::SOLUTIONS_LEN],
             chip_stats: Vec::new(),
             prev_chip_stats: Vec::new(),
@@ -250,6 +257,8 @@ struct Worker {
     board_name: String,
     board_serial: Option<String>,
     config: msp::Config,
+    /// Runtime settings changes from the API (OZ-OS settings panel).
+    settings_rx: Option<watch::Receiver<crate::settings::Settings>>,
     /// Previous `0x0023` payload, to detect which ring slots changed.
     prev_slots: Vec<u8>,
     /// Latest per-ASIC telemetry from `0x0028` messages.
@@ -347,6 +356,32 @@ async fn run_worker(mut w: Worker) {
             continue;
         };
 
+        // Apply the latest tuning settings before every frame, so a change
+        // from OZ-OS reaches the board without a restart.
+        if let Some(rx) = &mut w.settings_rx {
+            let apollo = rx.borrow_and_update().apollo.clone();
+            let clock_changed = apollo.osc != w.config.osc || apollo.ocp != w.config.ocp;
+            apply_apollo_settings(&mut w.config, &apollo);
+            if clock_changed && w.reader.is_some() {
+                // The STM32 takes the static oscillator and current limit
+                // when it boots. Close the tty so DTR drops and it reboots
+                // with the new values in the first config frame.
+                info!(
+                    osc = apollo.osc,
+                    ocp = apollo.ocp,
+                    "Apollo Gen 1 clock changed; restarting board link"
+                );
+                w.reader.take();
+                w.writer.take();
+                // Keep prev_slots: if the board keeps its share ring across
+                // the reboot, clearing it would re-submit old shares and the
+                // pool would reject them as duplicates.
+                w.prev_chip_stats.clear();
+                w.prev_chip_stats_at = None;
+                w.chip_hashrates.clear();
+                time::sleep(Duration::from_millis(500)).await;
+            }
+        }
         w.config.uptime_ms = start.elapsed().as_millis() as u32;
         let _ = task.template.share_target;
         // The stock miner sends 2 in this field even when the job's share
@@ -371,6 +406,21 @@ async fn run_worker(mut w: Worker) {
             debug!(frame = %hex::encode(&tx[..]), "Apollo Gen 1 tx frame");
         }
 
+        // Reopen the tty after a clock change rebooted the board link.
+        if w.reader.is_none() || w.writer.is_none() {
+            match open_port(&w.path).await {
+                Ok((reader, writer)) => {
+                    w.reader = Some(reader);
+                    w.writer = Some(writer);
+                    time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => {
+                    warn!(error = %e, "Apollo Gen 1 reopen failed; retrying");
+                    time::sleep(Duration::from_millis(300)).await;
+                    continue;
+                }
+            }
+        }
         let exchanged = match (w.reader.as_mut(), w.writer.as_mut()) {
             (Some(reader), Some(writer)) => exchange(reader, writer, &tx).await,
             _ => Err(anyhow!("serial port not open")),
@@ -397,6 +447,16 @@ async fn run_worker(mut w: Worker) {
                 .await;
         }
     }
+}
+
+/// Copies runtime Apollo settings into the MSP config sent to the board.
+fn apply_apollo_settings(cfg: &mut msp::Config, s: &crate::settings::ApolloSettings) {
+    cfg.osc = s.osc.clamp(30, 60);
+    cfg.ocp = s.ocp.clamp(1, 100);
+    cfg.ao_mode = if s.ao_mode { 1 } else { 0 };
+    let pwm = s.fan_pwm.min(100) as u32;
+    cfg.fan_pwm_low = pwm;
+    cfg.fan_pwm_high = pwm;
 }
 
 /// Opens the board's tty at the MSP baud rate and splits it.
@@ -785,6 +845,24 @@ mod tests {
             .find_descriptor(&apollo_device())
             .expect("Apollo Gen 1 descriptor");
         assert_eq!(desc.name, "Apollo BTC Gen 1");
+    }
+
+    #[test]
+    fn apollo_settings_apply_to_board_config() {
+        let mut cfg = msp::Config::default();
+        let s = crate::settings::ApolloSettings {
+            osc: 40,
+            ocp: 60,
+            ao_mode: true,
+            fan_pwm: 80,
+        };
+        apply_apollo_settings(&mut cfg, &s);
+        let p = cfg.encode();
+        assert_eq!(p[0x52], 40);
+        assert_eq!(p[0x26], 60);
+        assert_eq!(p[0x5a], 1);
+        assert_eq!(&p[0x46..0x4a], &80u32.to_le_bytes());
+        assert_eq!(&p[0x4a..0x4e], &80u32.to_le_bytes());
     }
 
     #[test]

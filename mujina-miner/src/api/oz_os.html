@@ -125,6 +125,58 @@
     color: var(--dim); text-align: center;
   }
   footer { color: var(--dim); font-size: 11px; margin-top: 18px; }
+  .btn { cursor: pointer; color: #fff; font: inherit; font-size: 12px; letter-spacing: 1px; }
+  .btn:hover { background: rgba(255, 255, 255, .12); }
+  .settings {
+    display: none; margin: 0 0 18px; padding: 14px 16px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+  }
+  .settings.open { display: block; }
+  .settings h2 { margin-bottom: 12px; }
+  .settings-grid {
+    display: grid; gap: 12px;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  }
+  .field {
+    display: flex; flex-direction: column; gap: 5px;
+    font-size: 11px; color: var(--dim); letter-spacing: .6px; text-transform: uppercase;
+  }
+  .field input[type="text"], .field input[type="number"] {
+    background: #000; color: #fff; border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 10px; font: inherit; font-size: 13px; letter-spacing: 0; width: 100%;
+  }
+  .field input[type="text"]:focus, .field input[type="number"]:focus {
+    outline: none; border-color: #fff;
+  }
+  .field.check {
+    flex-direction: row; align-items: center; gap: 8px;
+    text-transform: none; letter-spacing: 0; font-size: 12px; padding-top: 20px;
+  }
+  .field.check input { width: 16px; height: 16px; accent-color: #fff; }
+  .presets {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    margin-top: 12px; color: var(--dim); font-size: 11px;
+  }
+  .preset {
+    background: transparent; color: #fff; border: 1px solid var(--line);
+    border-radius: 999px; padding: 5px 11px; font: inherit; font-size: 11px;
+    letter-spacing: .5px; cursor: pointer;
+  }
+  .preset:hover { background: rgba(255, 255, 255, .12); }
+  .settings-actions {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px;
+  }
+  .primary {
+    background: #fff; color: #000; border: 1px solid #fff; border-radius: 999px;
+    padding: 8px 18px; font: inherit; font-size: 12px; font-weight: 700;
+    letter-spacing: 1px; cursor: pointer;
+  }
+  .primary:hover { background: #d8d8d8; }
+  .primary:disabled { opacity: .5; cursor: default; }
+  .settings-msg { font-size: 12px; color: var(--dim); }
+  .settings-msg.ok { color: var(--green); }
+  .settings-msg.err { color: var(--red); }
+  .hint { color: var(--dim); font-size: 11px; margin-top: 9px; line-height: 1.5; }
 </style>
 </head>
 <body>
@@ -141,6 +193,7 @@
     <div class="status">
       <div class="pill"><i class="dot" id="status-dot"></i><span id="status-text">CONNECTING</span></div>
       <div class="pill" id="clock">--:--:--</div>
+      <button class="pill btn" id="settings-toggle" type="button">SETTINGS</button>
     </div>
   </header>
 
@@ -154,6 +207,46 @@
   </div>
 
   <div class="poolrow" id="poolrow">Pool: --</div>
+
+  <section class="settings" id="settings" aria-label="Settings">
+    <h2>Settings</h2>
+    <div class="settings-grid">
+      <label class="field">Pool URL
+        <input id="s-pool-url" type="text" placeholder="stratum+tcp://pool.example:3333" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field">Pool worker (wallet)
+        <input id="s-pool-user" type="text" placeholder="bc1q...worker" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field">Pool password
+        <input id="s-pool-pass" type="text" placeholder="x" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field">Clock osc (30-60)
+        <input id="s-osc" type="number" min="30" max="60" step="1">
+      </label>
+      <label class="field">OCP limit (1-100)
+        <input id="s-ocp" type="number" min="1" max="100" step="1">
+      </label>
+      <label class="field">Fan PWM % (0-100)
+        <input id="s-fan-pwm" type="number" min="0" max="100" step="1">
+      </label>
+      <label class="field check">
+        <input id="s-ao-mode" type="checkbox"> Auto-tune clock (AO mode)
+      </label>
+    </div>
+    <div class="presets">
+      <span>Presets:</span>
+      <button class="preset" type="button" data-osc="30" data-ocp="48">ECO 30/48</button>
+      <button class="preset" type="button" data-osc="34" data-ocp="55">DEFAULT 34/55</button>
+      <button class="preset" type="button" data-osc="40" data-ocp="60">BALANCED 40/60</button>
+      <button class="preset" type="button" data-osc="50" data-ocp="75">TURBO 50/75</button>
+    </div>
+    <div class="settings-actions">
+      <button class="primary" id="settings-save" type="button">SAVE</button>
+      <button class="preset" id="settings-reload" type="button">RELOAD</button>
+      <span class="settings-msg" id="settings-msg"></span>
+    </div>
+    <div class="hint">Saved on the miner and kept after restart or power loss. Fan and auto-tune changes apply within a few seconds. A clock (osc/ocp) change briefly reboots the board link so the new static values are applied. A pool change clears old work and connects to the new pool. TURBO 50/75 stalled the test board; keep the fan at 100%.</div>
+  </section>
 
   <div class="section-head">
     <h2>Live ASIC view</h2>
@@ -432,6 +525,110 @@
     document.getElementById("status-text").textContent = "OFFLINE";
     document.getElementById("clock").textContent = new Date().toLocaleTimeString();
   }
+
+  // ---- Settings panel ----
+  function showSettingsMsg(text, cls) {
+    var el = document.getElementById("settings-msg");
+    el.textContent = text || "";
+    el.className = "settings-msg" + (cls ? " " + cls : "");
+  }
+
+  function fillSettings(s) {
+    if (!s) return;
+    var pool = s.pool || {}, apollo = s.apollo || {};
+    document.getElementById("s-pool-url").value = pool.url || "";
+    document.getElementById("s-pool-user").value = pool.user || "";
+    document.getElementById("s-pool-pass").value = pool.pass || "";
+    document.getElementById("s-osc").value = apollo.osc;
+    document.getElementById("s-ocp").value = apollo.ocp;
+    document.getElementById("s-fan-pwm").value = apollo.fan_pwm;
+    document.getElementById("s-ao-mode").checked = !!apollo.ao_mode;
+  }
+
+  function loadSettings(announce) {
+    fetch("/api/v0/settings", { cache: "no-store" })
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(function (s) {
+        fillSettings(s);
+        if (announce) showSettingsMsg("loaded current settings", "ok");
+      })
+      .catch(function (e) {
+        showSettingsMsg("cannot read settings: " + e.message, "err");
+      });
+  }
+
+  function saveSettings() {
+    var saveBtn = document.getElementById("settings-save");
+    var osc = Number(document.getElementById("s-osc").value);
+    var ocp = Number(document.getElementById("s-ocp").value);
+    var fan = Number(document.getElementById("s-fan-pwm").value);
+    if (!isFinite(osc) || !isFinite(ocp) || !isFinite(fan)) {
+      showSettingsMsg("osc, ocp and fan must be numbers", "err");
+      return;
+    }
+    var body = {
+      pool: {
+        url: document.getElementById("s-pool-url").value,
+        user: document.getElementById("s-pool-user").value,
+        pass: document.getElementById("s-pool-pass").value
+      },
+      apollo: {
+        osc: osc,
+        ocp: ocp,
+        ao_mode: document.getElementById("s-ao-mode").checked,
+        fan_pwm: fan
+      }
+    };
+    saveBtn.disabled = true;
+    showSettingsMsg("saving...", "");
+    fetch("/api/v0/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body)
+    })
+      .then(function (r) {
+        return r.text().then(function (t) {
+          var data = null;
+          try { data = JSON.parse(t); } catch (e) {}
+          if (!r.ok) {
+            var msg = typeof data === "string" ? data : (data && data.message) || ("HTTP " + r.status);
+            throw new Error(msg);
+          }
+          return data;
+        });
+      })
+      .then(function (s) {
+        fillSettings(s);
+        showSettingsMsg("saved - clock and fan apply now, pool reconnects if changed", "ok");
+      })
+      .catch(function (e) {
+        showSettingsMsg("not saved: " + e.message, "err");
+      })
+      .then(function () {
+        saveBtn.disabled = false;
+      });
+  }
+
+  document.getElementById("settings-toggle").addEventListener("click", function () {
+    var panel = document.getElementById("settings");
+    panel.classList.toggle("open");
+    if (panel.classList.contains("open")) loadSettings(false);
+  });
+  document.getElementById("settings-reload").addEventListener("click", function () {
+    loadSettings(true);
+  });
+  document.getElementById("settings-save").addEventListener("click", saveSettings);
+  Array.prototype.forEach.call(document.querySelectorAll(".preset[data-osc]"), function (btn) {
+    btn.addEventListener("click", function () {
+      document.getElementById("s-osc").value = btn.getAttribute("data-osc");
+      document.getElementById("s-ocp").value = btn.getAttribute("data-ocp");
+      showSettingsMsg("preset filled - press SAVE to apply", "");
+    });
+  });
+  loadSettings(false);
 
   function poll() {
     fetch("/api/v0/miner", { cache: "no-store" })

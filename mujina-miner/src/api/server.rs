@@ -24,6 +24,7 @@ use super::{
     v0,
 };
 use crate::api_client::types::MinerTelemetry;
+use crate::settings::SettingsStore;
 
 /// API server configuration.
 #[derive(Debug, Clone)]
@@ -38,6 +39,7 @@ pub(crate) struct SharedState {
     pub miner_telemetry_rx: watch::Receiver<MinerTelemetry>,
     pub board_registry: Arc<Mutex<BoardRegistry>>,
     pub scheduler_cmd_tx: mpsc::Sender<SchedulerCommand>,
+    pub settings: Arc<SettingsStore>,
 }
 
 impl SharedState {
@@ -82,6 +84,7 @@ pub async fn serve(
     miner_telemetry_rx: watch::Receiver<MinerTelemetry>,
     mut board_reg_rx: mpsc::Receiver<BoardRegistration>,
     scheduler_cmd_tx: mpsc::Sender<SchedulerCommand>,
+    settings: Arc<SettingsStore>,
 ) -> Result<()> {
     let board_registry = Arc::new(Mutex::new(BoardRegistry::new()));
 
@@ -96,7 +99,12 @@ pub async fn serve(
         }
     });
 
-    let app = build_router(miner_telemetry_rx, board_registry, scheduler_cmd_tx);
+    let app = build_router(
+        miner_telemetry_rx,
+        board_registry,
+        scheduler_cmd_tx,
+        settings,
+    );
 
     let listener = TcpListener::bind(&config.bind_addr).await?;
     let actual_addr = listener.local_addr()?;
@@ -132,11 +140,13 @@ pub(crate) fn build_router(
     miner_telemetry_rx: watch::Receiver<MinerTelemetry>,
     board_registry: Arc<Mutex<BoardRegistry>>,
     scheduler_cmd_tx: mpsc::Sender<SchedulerCommand>,
+    settings: Arc<SettingsStore>,
 ) -> Router {
     let state = SharedState {
         miner_telemetry_rx,
         board_registry,
         scheduler_cmd_tx,
+        settings,
     };
 
     let (router, api) = OpenApiRouter::new()
@@ -176,11 +186,21 @@ mod tests {
         _miner_tx: watch::Sender<MinerTelemetry>,
         /// Receives commands sent by PATCH handlers.
         _cmd_rx: mpsc::Receiver<SchedulerCommand>,
+        /// Settings store served by GET/PUT /api/v0/settings.
+        settings: Arc<SettingsStore>,
     }
 
     fn build_test_router(
         miner_state: MinerTelemetry,
         board_states: Vec<BoardTelemetry>,
+    ) -> TestFixtures {
+        build_test_router_with_settings(miner_state, board_states, crate::settings::Settings::default())
+    }
+
+    fn build_test_router_with_settings(
+        miner_state: MinerTelemetry,
+        board_states: Vec<BoardTelemetry>,
+        settings_value: crate::settings::Settings,
     ) -> TestFixtures {
         let (miner_tx, miner_rx) = watch::channel(miner_state);
         let (cmd_tx, cmd_rx) = mpsc::channel::<SchedulerCommand>(16);
@@ -193,11 +213,18 @@ mod tests {
             board_senders.push(tx);
         }
 
+        let settings = Arc::new(SettingsStore::new(settings_value, None));
         TestFixtures {
-            router: build_router(miner_rx, Arc::new(Mutex::new(registry)), cmd_tx),
+            router: build_router(
+                miner_rx,
+                Arc::new(Mutex::new(registry)),
+                cmd_tx,
+                settings.clone(),
+            ),
             _board_senders: board_senders,
             _miner_tx: miner_tx,
             _cmd_rx: cmd_rx,
+            settings,
         }
     }
 
@@ -409,6 +436,91 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("OZ-OS"));
         assert!(body.contains("/api/v0/miner"));
+        assert!(body.contains("/api/v0/settings"));
+    }
+
+    async fn send_json(app: Router, method: &str, uri: &str, body: &str) -> (http::StatusCode, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn settings_get_and_put_round_trip() {
+        let fixtures = build_test_router_with_settings(
+            MinerTelemetry::default(),
+            vec![],
+            crate::settings::Settings::default(),
+        );
+        let (status, body) = get(fixtures.router.clone(), "/api/v0/settings").await;
+        assert_eq!(status, 200);
+        let current: crate::settings::Settings = serde_json::from_str(&body).unwrap();
+        assert_eq!(current.apollo.osc, 34);
+
+        let mut next = current.clone();
+        next.apollo.osc = 36;
+        next.apollo.ocp = 56;
+        next.apollo.fan_pwm = 90;
+        next.pool.url = "pool.example:3333".into();
+        next.pool.user = "wallet.worker".into();
+        let (status, body) = send_json(
+            fixtures.router.clone(),
+            "PUT",
+            "/api/v0/settings",
+            &serde_json::to_string(&next).unwrap(),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let saved: crate::settings::Settings = serde_json::from_str(&body).unwrap();
+        assert_eq!(saved.pool.url, "stratum+tcp://pool.example:3333");
+        assert_eq!(saved.apollo.osc, 36);
+        assert_eq!(saved.apollo.fan_pwm, 90);
+        assert_eq!(fixtures.settings.get().apollo.ocp, 56);
+
+        let (status, body) = get(fixtures.router.clone(), "/api/v0/settings").await;
+        assert_eq!(status, 200);
+        let again: crate::settings::Settings = serde_json::from_str(&body).unwrap();
+        assert_eq!(again.apollo.osc, 36);
+    }
+
+    #[tokio::test]
+    async fn settings_put_rejects_bad_values() {
+        let fixtures = build_test_router(MinerTelemetry::default(), vec![]);
+        let mut bad = crate::settings::Settings::default();
+        bad.pool.url = "http://not-stratum:3333".into();
+        bad.pool.user = "wallet".into();
+        let (status, body) = send_json(
+            fixtures.router.clone(),
+            "PUT",
+            "/api/v0/settings",
+            &serde_json::to_string(&bad).unwrap(),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert!(body.contains("pool URL"), "{body}");
+        // Nothing changed in the store.
+        assert_eq!(fixtures.settings.get().pool.url, "");
+
+        let mut bad = crate::settings::Settings::default();
+        bad.pool.url = "stratum+tcp://pool:3333".into();
+        bad.pool.user = "wallet".into();
+        bad.apollo.osc = 99;
+        let (status, body) = send_json(
+            fixtures.router.clone(),
+            "PUT",
+            "/api/v0/settings",
+            &serde_json::to_string(&bad).unwrap(),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert!(body.contains("osc"), "{body}");
     }
 
     #[tokio::test]

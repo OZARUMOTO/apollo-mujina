@@ -878,6 +878,15 @@ impl Scheduler {
                 let _ = miner_telemetry_tx.send(self.compute_miner_telemetry());
                 let _ = reply.send(Ok(()));
             }
+            SchedulerCommand::SetSourceInfo { name, url } => {
+                if let Some(source) = self.sources.values_mut().next() {
+                    source.name = name;
+                    source.url = url;
+                    source.last_job = None;
+                    source.difficulty_alarm.reset();
+                }
+                let _ = miner_telemetry_tx.send(self.compute_miner_telemetry());
+            }
         }
     }
 
