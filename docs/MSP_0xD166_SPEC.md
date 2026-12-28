@@ -162,7 +162,7 @@ Master keeps the previous 40-slot snapshot and emits any slot whose 20 bytes cha
 ### 4.3 Other Slave -> Master Messages
 - `0x0022` (215 bytes): Extended slave/SPI statistics
 - `0x0027` (98 bytes): Short PWC/alert block
-- `0x0028` (4819 bytes): Per-PWC & per-chip `Btc16StatData` counters (solutions, errors, restarts, osc per chip). Layout:
+- `0x0028` (4819 bytes): Per-PWC & per-chip `Btc16StatData` counters (solutions, errors, restarts, osc per chip). The board has 44 Bitfury Clarke ASICs (14 nm, part `B1549493-010`, not Bitmain); `Btc16` is only the struct name in stock firmware. Layout:
   - `0x00` `u8`: group (chain) count, up to 4
   - for chain `c` in `0..4`: a `0x323`-byte block at `0x36 + c * 0x323`
   - each block holds 11 records of `0x44` bytes, one per chip (4 x 11 = 44 chips)

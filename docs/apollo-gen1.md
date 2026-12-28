@@ -15,11 +15,12 @@ Mujina board driver, and added chip-level telemetry and a web UI on top.
 - Serial: 921600 baud, 8N1, raw mode.
 - Controller: STM32 slave that builds block headers, rolls extranonce2 and
   nonce, and hashes across 44 ASICs.
-- ASICs: 4 SPI chains, 11 chips per chain.
+- ASICs: 44 x Bitfury Clarke (14 nm, part `B1549493-010`), in 4 SPI chains
+  of 11 chips each. These are not Bitmain chips.
 - Two 12 V power rails with voltage and current sensing, one fan, two
   temperature sensors.
-- Two Bitcoin ASIC families are fused to one board (BM1362 / BM1366 class
-  16 nm parts, called `Btc16` in stock firmware).
+- Stock firmware calls the chip statistics `Btc16` in its symbols. That is
+  only a struct name; the board does not use 16 nm BM13xx chips.
 
 ## How we did it
 
@@ -55,6 +56,7 @@ The full wire format is in [`MSP_0xD166_SPEC.md`](MSP_0xD166_SPEC.md).
 
 The `0x0028` payload was not documented anywhere. We collected captures from
 stock firmware and matched them against the chip table that stock prints.
+Each chip is a Bitfury Clarke ASIC (14 nm, part `B1549493-010`).
 
 Layout:
 
